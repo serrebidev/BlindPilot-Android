@@ -74,7 +74,8 @@ class CloudBackendTest {
     }
 
     @Test fun transientFailureIsRetriedOnlyBeforeOutput() {
-        server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
+        // No Retry-After: OkHttp itself replays a 503 that says Retry-After: 0.
+        server.enqueue(MockResponse().setResponseCode(503))
         server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"Back"},"finish_reason":"stop"}]}"""))
         val events = mutableListOf<GenerationEvent>()
         assertEquals("Back", backend.generate(request(profile = Profile(streaming = false)), Cancellation(), events::add))
