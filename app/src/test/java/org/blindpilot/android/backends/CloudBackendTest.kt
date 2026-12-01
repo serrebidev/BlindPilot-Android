@@ -110,6 +110,15 @@ class CloudBackendTest {
         assertEquals("/v1/models", server.takeRequest().path)
     }
 
+    @Test fun ollamaModelsWorkWithNoApiKeyAndNoAuthHeader() {
+        server.enqueue(MockResponse().setBody("""{"data":[{"id":"llama3.2"},{"id":"qwen3"}]}"""))
+        val ollama = Account(provider = "ollama", baseUrl = server.url("/v1").toString(), apiKey = "", model = "llama3.2")
+        assertEquals(listOf("llama3.2", "qwen3"), backend.models(ollama, Cancellation()))
+        val recorded = server.takeRequest()
+        assertEquals("/v1/models", recorded.path)
+        assertNull(recorded.getHeader("Authorization"))
+    }
+
     @Test fun textAttachmentIsInlinedAndUnsupportedImagesFailBeforeSend() {
         val file = File.createTempFile("blindpilot", ".txt").apply { writeText("Attached text") }
         try {

@@ -114,6 +114,7 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
     fun savePrompt(title:String,body:String) { writableDatabase.insertOrThrow("prompts",null,ContentValues().apply { put("id",UUID.randomUUID().toString());put("title",title);put("body",body) }) }
     fun prompts():List<Pair<String,String>> = readableDatabase.rawQuery("SELECT title,body FROM prompts ORDER BY title",null).use { c -> buildList { while(c.moveToNext()) add(c.getString(0) to c.getString(1)) } }
     fun deletePrompt(title:String) { writableDatabase.delete("prompts","title=?",arrayOf(title)) }
+    fun updatePrompt(oldTitle:String,title:String,body:String) { writableDatabase.update("prompts",ContentValues().apply { put("title",title);put("body",body) },"title=?",arrayOf(oldTitle)) }
     private fun escapeLike(s:String)=s.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")
     private fun attachmentsJson(list:List<Attachment>)=JSONArray().apply { list.forEach { put(JSONObject().put("name",it.name).put("mimeType",it.mimeType).put("path",it.path)) } }
     private fun parseAttachments(s:String):List<Attachment> { val a=JSONArray(s);return List(a.length()) { val j=a.getJSONObject(it); Attachment(j.getString("name"),j.getString("mimeType"),File(j.getString("path")).canonicalPath.also { path -> require(path.startsWith(files.canonicalPath+File.separator)) { "Invalid stored attachment" } }) } }

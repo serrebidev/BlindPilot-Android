@@ -10,11 +10,17 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 
 ## Features
 
-- Cloud chat: OpenRouter, OpenAI, ChatGPT plan sign-in, Claude, Gemini, Z.AI, Moonshot AI, Kimi, DeepSeek, Demon Route, Command Code, OpenCode Go, and any OpenAI-compatible service. Streaming, cancellation, attachments (images, PDF, UTF-8 text), OpenRouter server tools, and reasoning effort.
+- Cloud chat: OpenRouter, OpenAI, ChatGPT plan sign-in, Claude, Gemini, Z.AI, Moonshot AI, Kimi, DeepSeek, Demon Route, Command Code, OpenCode Go, Ollama (local, editable base URL, API key optional; cleartext allowed only to localhost and 127.0.0.1), and any OpenAI-compatible service. Streaming, cancellation, attachments (images, PDF, UTF-8 text), OpenRouter server tools, and reasoning effort.
 - Remote Hermes over its WebSocket gateway: sessions, history, slash commands, questions, and approvals.
 - On-device models: llama.cpp runs GGUF models offline. Browse Hugging Face's GGUF index by most downloaded, most liked, trending, or recently updated. Or import a file or download from an address. Every download is checked against the publisher's SHA-256.
 - Device assistance: an opt-in accessibility service lets a model read the screen and propose one action at a time. You approve every action, and Stop is always available in the app and in the notification. Your screen reader stays on.
 - Profiles with system prompt, generation settings, and a default account and model. Conversation history with search, rename, export, and delete. Saved prompts.
+- Export in Markdown, Web page (HTML), or Plain text, and Copy conversation as plain text. Attachment names are listed in exports; attachment files are not included.
+- Browse code blocks and Browse links across the whole open conversation, with copy, read, open, and copy-as-Markdown actions.
+- Retry from here on a message or a response: a new conversation keeps the earlier history and puts that message and its attachments back in the composer without sending.
+- Saved prompts can be edited, and Save as prompt and send (next to Send) saves the current message as a prompt and sends it.
+- Find in all conversations: Search messages in the Conversations list searches message text, not just titles.
+- Jump to latest response and Repeat last announcement in the menu.
 - Model lists sort A to Z, Z to A, newest first, or oldest first.
 - Ask aside: a separate question about the conversation so far, to any account and model. No tools, nothing saved.
 - Compact conversation: summarizes all but the newest six messages into a new conversation. The original stays unchanged.
@@ -22,9 +28,9 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - Preferences: read back each sent message, sounds for sent, answered and failed, a notification when a task finishes in the background (choosing it opens that conversation), and update checks at startup.
 - Updates itself: Check for updates downloads the new version, checks it against the published SHA-256, and hands it to Android's installer. Accounts and conversations are kept.
 - Usage report: an OpenRouter account's usage, limit and balance.
-- Screen reader actions: swipe up or down on a message or conversation in TalkBack or Backtalk to choose an action. Messages offer read all, copy, edit, edit and resend, resend, regenerate, save as prompt, new chat from here, ask aside, share, links, code blocks, and delete. Conversations offer open, rename, export, and delete. Long press shows the same actions as a menu.
+- Screen reader actions: swipe up or down on a message or conversation in TalkBack or Backtalk to choose an action. Messages offer read all, copy, edit, edit and resend, resend, regenerate, retry from here, save as prompt, new chat from here, ask aside, share, links, code blocks, and delete. Conversations offer open, rename, export, copy, and delete. Long press shows the same actions as a menu.
 
-Keyboard: Control+Enter sends, Control+N starts a new chat, Control+L lists conversations, Control+M opens the menu, and Escape stops a running task.
+Keyboard: Control+Enter sends, Control+N starts a new chat, Control+L lists conversations, Control+M opens the menu, Control+R jumps to the latest response, Control+Shift+R repeats the last announcement, and Escape stops a running task.
 
 ## Status
 

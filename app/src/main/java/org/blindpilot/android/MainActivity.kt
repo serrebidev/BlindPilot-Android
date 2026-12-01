@@ -47,6 +47,7 @@ class MainActivity : Activity() {
     private lateinit var profileButton: Button
     private lateinit var modelButton: Button
     private lateinit var adapter: ArrayAdapter<String>
+    private lateinit var messagesList: ListView
     private lateinit var attachmentsView: TextView
     private lateinit var composer: EditText
     private lateinit var deviceActions: CheckBox
@@ -101,6 +102,7 @@ class MainActivity : Activity() {
             setOnItemClickListener { _, _, position, _ -> openMessage(position) }
             setOnItemLongClickListener { _, _, position, _ -> actionMenu(messageActions(position)); true }
         }
+        messagesList = list
         root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(empty)
         statusView = TextView(this).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE; setPadding(0, dp(4), 0, dp(4)) }
@@ -115,7 +117,7 @@ class MainActivity : Activity() {
         root.addView(labeled("Message", composer))
         deviceActions = CheckBox(this).apply { text = "Let the model operate this device" }
         root.addView(deviceActions)
-        root.addView(row(button("Send") { send() }, button("Stop") { stop() }))
+        root.addView(row(button("Send") { send() }, button("Save as prompt and send") { savePromptAndSend() }, button("Stop") { stop() }))
         return root
     }
 
@@ -222,12 +224,20 @@ class MainActivity : Activity() {
 
     private fun stop() { if (controller.busy) controller.stop() else say("Nothing is running.") }
 
+    private fun savePromptAndSend() {
+        val text = composer.text.toString().trim()
+        if (text.isEmpty() && pending.isEmpty()) { composer.requestFocus(); return say("Write a message first.") }
+        if (text.isEmpty()) return send()
+        textPrompt("Prompt title", text.lineSequence().first().take(60)) { title -> store.savePrompt(title, text); say("Prompt saved"); send() }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (event.isCtrlPressed) when (keyCode) {
             KeyEvent.KEYCODE_ENTER -> { send(); return true }
             KeyEvent.KEYCODE_N -> { newChat(); return true }
             KeyEvent.KEYCODE_L -> { showConversations(); return true }
             KeyEvent.KEYCODE_M -> { showMenu(); return true }
+            KeyEvent.KEYCODE_R -> { if (event.isShiftPressed) repeatAnnouncement() else jumpToLatest(); return true }
         }
         if (keyCode == KeyEvent.KEYCODE_ESCAPE && controller.busy) { stop(); return true }
         return super.onKeyDown(keyCode, event)
@@ -288,11 +298,13 @@ class MainActivity : Activity() {
         if (row.state == "streaming") return actions
         if (row.message.role == "assistant") {
             actions += "Regenerate" to { regenerate(row) }
+            actions += "Retry from here" to { rows.lastOrNull { it.id < row.id && it.message.role == "user" }?.let(::retryFrom) ?: say("There is no message of yours before this response.") }
             actions += "Edit" to { editMessage(row, resend = false) }
         } else {
             actions += "Edit and resend" to { editMessage(row, resend = true) }
             actions += "Edit" to { editMessage(row, resend = false) }
             actions += "Resend" to { answer(row) }
+            actions += "Retry from here" to { retryFrom(row) }
             actions += "Save as prompt" to { textPrompt("Prompt title", text.lineSequence().first().take(60)) { store.savePrompt(it, text); say("Prompt saved") } }
         }
         actions += "New chat from here" to { branch(row) }
@@ -318,6 +330,82 @@ class MainActivity : Activity() {
     }
 
     private fun linksIn(text: String) = Regex("https?://[^\\s)>\\]\"']+").findAll(text).map { it.value }.distinct().toList()
+
+    /** (link text, address) pairs: markdown links keep their text; bare addresses use the address as text. */
+    private fun linksWithText(text: String): List<Pair<String, String>> {
+        val found = mutableListOf<Pair<String, String>>()
+        val markdown = Regex("\\[([^\\]]+)\\]\\((https?://[^)\\s]+)\\)")
+        val marked = markdown.findAll(text).map { it.range }.toList()
+        markdown.findAll(text).forEach { found += it.groupValues[1] to it.groupValues[2] }
+        Regex("https?://[^\\s)>\\]\"']+").findAll(text).forEach { match ->
+            if (marked.none { match.range.first in it }) found += match.value to match.value
+        }
+        return found.distinctBy { it.second }
+    }
+
+    /** New conversation with the history before [user], and [user]'s text and attachments back in the composer. Nothing is sent. */
+    private fun retryFrom(user: MessageRow) {
+        if (controller.busy) return say("A task is already running. Choose Stop first.")
+        val source = conversation() ?: return
+        val id = store.newConversation("${source.title} (retry)", source.accountId, source.profileId)
+        rows.filter { it.id < user.id }.forEach { store.addMessage(id, it.message, it.state) }
+        pending.clear()
+        pending.addAll(user.message.attachments)
+        openConversation(id)
+        composer.setText(user.message.content)
+        composer.setSelection(composer.text.length)
+        composer.requestFocus()
+        say("Retry ready: your message is in the composer with the earlier history kept. Choose Send when ready.")
+    }
+
+    private fun jumpToLatest() {
+        val index = rows.indexOfLast { it.message.role == "assistant" }
+        if (index < 0) return say("No responses yet in this conversation.")
+        messagesList.requestFocus()
+        messagesList.setSelection(index)
+        say(summary(rows[index]))
+    }
+
+    /** Re-sets the status text so the live region speaks it again. */
+    private fun repeatAnnouncement() {
+        val current = controller.status
+        statusView.text = ""
+        statusView.post { if (!isDestroyed) statusView.text = current }
+    }
+
+    private fun readText(title: String, text: String) {
+        val body = TextView(this).apply {
+            this.text = text; setTextIsSelectable(true); textSize = 18f; setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        AlertDialog.Builder(this).setTitle(title).setView(ScrollView(this).apply { addView(body) })
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Copy") { _, _ -> copy(text, title) }
+            .show()
+    }
+
+    private fun browseCode() {
+        if (conversationId.isEmpty()) return say("Open a conversation first.")
+        val blocks = rows.flatMap { codeIn(it.message.content) }
+        if (blocks.isEmpty()) return say("No code blocks in this conversation.")
+        searchList("Code blocks", blocks.mapIndexed { i, c -> "Block ${i + 1}: " + c.lineSequence().first().take(80) },
+            actions = { index -> listOf<Pair<String, () -> Unit>>(
+                "Copy" to { copy(blocks[index], "Code block") },
+                "Read" to { readText("Code block ${index + 1}", blocks[index]) },
+            ) }) { copy(blocks[it], "Code block") }
+    }
+
+    private fun browseLinks() {
+        if (conversationId.isEmpty()) return say("Open a conversation first.")
+        val links = rows.flatMap { linksWithText(it.message.content) }.distinctBy { it.second }
+        if (links.isEmpty()) return say("No links in this conversation.")
+        fun open(index: Int) = startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(links[index].second)))
+        searchList("Links", links.map { (text, url) -> if (text == url) url else "$text, $url" },
+            actions = { index -> listOf<Pair<String, () -> Unit>>(
+                "Open" to { open(index) },
+                "Copy" to { copy(links[index].second, "Link") },
+                "Copy as Markdown" to { copy("[${links[index].first}](${links[index].second})", "Link as Markdown") },
+            ) }) { open(it) }
+    }
 
     /** Answers [user] again. Later messages are removed only after confirmation. */
     private fun answer(user: MessageRow) {
@@ -422,9 +510,19 @@ class MainActivity : Activity() {
             "Open" to { openConversation(chosen.id) },
             "Rename" to { textPrompt("Conversation title", chosen.title) { store.rename(chosen.id, it) } },
             "Export" to { export(chosen.id) },
+            "Copy" to { copyConversation(chosen.id) },
             "Delete" to { confirm("Delete ${chosen.title}? This cannot be undone.") { store.deleteConversation(chosen.id); refresh(); say("Conversation deleted") } },
         )
-        searchList("Conversations", all.map { it.title }, "New chat" to ::newChat, actions = { actions(all[it]) }) { openConversation(all[it].id) }
+        searchList("Conversations", all.map { it.title }, "New chat" to ::newChat,
+            "Search messages" to { textPrompt("Search messages", "") { query -> searchMessages(query) } },
+            actions = { actions(all[it]) }) { openConversation(all[it].id) }
+    }
+
+    /** Finds conversations whose message text matches [query], not just their titles. */
+    private fun searchMessages(query: String) {
+        val matches = store.conversations(query)
+        if (matches.isEmpty()) return say("No conversations have messages matching $query.")
+        searchList("Conversations matching $query", matches.map { it.title }) { openConversation(matches[it].id) }
     }
 
     private fun openConversation(id: String) {
@@ -436,12 +534,22 @@ class MainActivity : Activity() {
     }
 
     private var exportId = ""
+    private var exportFormat = "md"
     @Suppress("DEPRECATION")
     private fun export(id: String) {
-        exportId = id
-        val title = store.conversation(id)?.title ?: "conversation"
-        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("text/markdown")
-            .putExtra(Intent.EXTRA_TITLE, title.replace(Regex("[\\\\/:*?\"<>|]"), " ").take(60) + ".md"), REQUEST_EXPORT)
+        val formats = listOf("Markdown" to ("md" to "text/markdown"), "Web page (HTML)" to ("html" to "text/html"), "Plain text" to ("txt" to "text/plain"))
+        pick("Export format", formats.map { it.first }) { index ->
+            exportId = id
+            exportFormat = formats[index].second.first
+            val title = store.conversation(id)?.title ?: "conversation"
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(formats[index].second.second)
+                .putExtra(Intent.EXTRA_TITLE, title.replace(Regex("[\\\\/:*?\"<>|]"), " ").take(60) + "." + exportFormat), REQUEST_EXPORT)
+        }
+    }
+
+    private fun copyConversation(id: String) {
+        val conversation = store.conversation(id) ?: return say("Open a conversation first.")
+        copy(Export.plainText(conversation.title, store.messages(id)), "Conversation")
     }
 
     // Menu
@@ -452,6 +560,11 @@ class MainActivity : Activity() {
             "Hermes sessions" to ::showHermesSessions, "Hermes commands" to ::showHermesCommands,
             "Rename conversation" to { conversation()?.let { c -> textPrompt("Conversation title", c.title) { store.rename(c.id, it) } } ?: say("Open a conversation first.") },
             "Export conversation" to { if (conversationId.isEmpty()) say("Open a conversation first.") else export(conversationId) },
+            "Copy conversation" to { if (conversationId.isEmpty()) say("Open a conversation first.") else copyConversation(conversationId) },
+            "Browse code blocks" to ::browseCode,
+            "Browse links" to ::browseLinks,
+            "Jump to latest response" to ::jumpToLatest,
+            "Repeat last announcement" to ::repeatAnnouncement,
             "Delete conversation" to { conversation()?.let { c -> confirm("Delete ${c.title}? This cannot be undone.") { store.deleteConversation(c.id); newChat() } } ?: say("Open a conversation first.") },
             "Compact conversation" to ::compact, "Usage report" to ::showUsage,
             "Device assistance" to ::showDeviceAssistance, "Preferences" to ::showPreferences,
@@ -468,10 +581,27 @@ class MainActivity : Activity() {
             if (index == prompts.size) {
                 val body = composer.text.toString().trim()
                 if (body.isEmpty()) say("Write the prompt in the message field first.") else textPrompt("Prompt title", "") { store.savePrompt(it, body); say("Prompt saved") }
-            } else pick(prompts[index].first, listOf("Insert", "Delete")) { action ->
-                if (action == 0) { composer.text.insert(composer.selectionStart.coerceAtLeast(0), prompts[index].second); composer.requestFocus() }
-                else { store.deletePrompt(prompts[index].first); say("Prompt deleted") }
+            } else pick(prompts[index].first, listOf("Insert", "Edit", "Delete")) { action ->
+                when (action) {
+                    0 -> { composer.text.insert(composer.selectionStart.coerceAtLeast(0), prompts[index].second); composer.requestFocus() }
+                    1 -> editPrompt(prompts[index])
+                    else -> { store.deletePrompt(prompts[index].first); say("Prompt deleted") }
+                }
             }
+        }
+    }
+
+    private fun editPrompt(prompt: Pair<String, String>) {
+        val title = input(prompt.first)
+        val body = input(prompt.second, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES).apply { minLines = 3 }
+        form("Edit prompt", listOf(labeled("Prompt title", title), labeled("Prompt text", body))) {
+            val newTitle = title.text.toString().trim()
+            val newBody = body.text.toString().trim()
+            if (newTitle.isEmpty()) return@form "Enter a title."
+            if (newBody.isEmpty()) return@form "Enter the prompt text."
+            store.updatePrompt(prompt.first, newTitle, newBody)
+            say("Prompt updated")
+            null
         }
     }
 
@@ -540,7 +670,8 @@ class MainActivity : Activity() {
             "chatgpt" -> fields += TextView(this).apply { text = "After saving, choose Sign in with ChatGPT. An OpenAI API key cannot use a ChatGPT plan." }
             else -> {
                 if (account.provider == "openai_compatible") fields += listOf(labeled("Base URL", baseUrl), labeled("API mode", apiMode))
-                fields += listOf(labeled("API key", secret), labeled("Model ID, or choose later with the Model button", model),
+                if (account.provider == "ollama") fields += labeled("Base URL", baseUrl)
+                fields += listOf(labeled(if (account.provider == "ollama") "API key, optional" else "API key", secret), labeled("Model ID, or choose later with the Model button", model),
                     labeled("Custom headers, JSON object", headers), labeled("Custom request fields, JSON object", body))
             }
         }
@@ -1003,9 +1134,15 @@ class MainActivity : Activity() {
             REQUEST_MODEL -> task("Importing model. Choose Stop to cancel.") { cancel -> "${models.import(uri, cancel, progress("Importing")).name} imported" }
             REQUEST_EXPORT -> {
                 val id = exportId
+                val format = exportFormat
                 task("Exporting conversation") { _ ->
                     val title = store.conversation(id)?.title.orEmpty()
-                    val text = "# $title\n\n" + store.messages(id).joinToString("\n\n") { "## ${if (it.role == "user") "You" else "Assistant"}\n\n${it.content}" }
+                    val messages = store.messages(id)
+                    val text = when (format) {
+                        "html" -> Export.html(title, messages)
+                        "txt" -> Export.plainText(title, messages)
+                        else -> Export.markdown(title, messages)
+                    }
                     contentResolver.openOutputStream(uri)!!.use { it.write(text.toByteArray()) }
                     "Conversation exported"
                 }
@@ -1036,7 +1173,21 @@ class MainActivity : Activity() {
 
             Reading answers: the Messages list shows a short preview of each message. Activate a message to read all of it, select text, copy, share, or open its links and code blocks.
 
-            Message and conversation actions: with TalkBack or Backtalk, swipe up or down on a message or conversation to choose an action, then double tap. Your messages offer read all, copy, edit, edit and resend, resend, save as prompt, new chat from here, ask aside, share, links, code blocks, and delete. Responses offer regenerate and edit in place of resend. Conversations offer open, rename, export, and delete. Long press shows the same actions as a menu.
+            Message and conversation actions: with TalkBack or Backtalk, swipe up or down on a message or conversation to choose an action, then double tap. Your messages offer read all, copy, edit, edit and resend, resend, retry from here, save as prompt, new chat from here, ask aside, share, links, code blocks, and delete. Responses offer regenerate, retry from here, and edit in place of resend. Conversations offer open, rename, export, copy, and delete. Long press shows the same actions as a menu.
+
+            Export and copy: Menu, Export conversation asks Markdown, Web page (HTML), or Plain text, then where to save. Menu, Copy conversation copies the whole conversation as plain text. Attachment names are listed in exports; attachment files are not included.
+
+            Browse the whole conversation: Menu, Browse code blocks lists every code block; activating one copies it, and its actions offer Copy and Read. Menu, Browse links lists every link; activating one opens it, and its actions offer Open, Copy, and Copy as Markdown.
+
+            Retry from here: on your message, or on a response (meaning your message before it), starts a new conversation titled with (retry), keeps the history before that message, and puts the message and its attachments back in the composer without sending.
+
+            Saved prompts: Prompts lists your prompts with Insert, Edit, and Delete. Edit changes the title and text. The Save as prompt and send button next to Send asks for a title, saves the current message as a prompt, then sends it.
+
+            Finding conversations: the Conversations list Filter matches titles. Its Search messages button searches message text across all conversations and opens the one you choose.
+
+            Jump and repeat: Menu, Jump to latest response moves to the newest response and reads its preview. Menu, Repeat last announcement speaks the current status again.
+
+            Ollama: add an Ollama (local) account to chat with Ollama on this device or network, for example through Termux. The Base URL is editable and the API key is optional. Cleartext is allowed only to localhost and 127.0.0.1.
 
             Ask aside: a message action that asks a separate question about the conversation up to that message. Choose the account and model. It uses no tools, and neither the question nor the answer is saved.
 
@@ -1054,7 +1205,7 @@ class MainActivity : Activity() {
 
             Reporting a problem: open Menu, then Report an issue on GitHub, and type a title and a description. Open GitHub shows GitHub's new issue page with both filled in and your BlindPilot version and device added. Sign in on GitHub and press Create.
 
-            Keyboard: Control+Enter sends. Control+N starts a new chat. Control+L lists conversations. Control+M opens the menu. Escape stops a running task.
+            Keyboard: Control+Enter sends. Control+N starts a new chat. Control+L lists conversations. Control+M opens the menu. Control+R jumps to the latest response. Control+Shift+R repeats the last announcement. Escape stops a running task.
         """.trimIndent()
     }
 }

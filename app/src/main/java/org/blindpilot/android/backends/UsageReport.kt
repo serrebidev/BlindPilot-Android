@@ -18,7 +18,7 @@ object UsageReport {
     fun fetch(account: Account, cancellation: Cancellation, base: String = "https://openrouter.ai/api/v1"): String {
         val head = "Account: ${account.name}\nProvider: ${ProviderCatalog.find(account.provider)?.label ?: account.provider}"
         if (account.provider != "openrouter") return "$head\n${when (account.provider) {
-            "local" -> "On-device models run on this device, so there is no usage or balance to report."
+            "local", "ollama" -> "This model runs locally, so there is no usage or balance to report."
             else -> "This provider does not publish usage for this account."
         }}"
         val key = get("$base/key", account.apiKey, cancellation).optJSONObject("data") ?: JSONObject()
