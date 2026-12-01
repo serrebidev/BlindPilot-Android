@@ -20,15 +20,15 @@ class DeviceAccessibilityService : AccessibilityService(), DeviceExecutor {
 
     override fun onServiceConnected() { current = this }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-    override fun onInterrupt() { TaskService.cancelActive() }
+    override fun onInterrupt() { TaskService.cancelDeviceControl() }
     override fun onUnbind(intent: Intent?): Boolean {
-        TaskService.cancelActive()
+        TaskService.cancelDeviceControl()
         if (current === this) current = null
         clearTargets()
         return super.onUnbind(intent)
     }
     override fun onDestroy() {
-        TaskService.cancelActive()
+        TaskService.cancelDeviceControl()
         if (current === this) current = null
         clearTargets()
         super.onDestroy()

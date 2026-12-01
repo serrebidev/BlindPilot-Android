@@ -49,6 +49,36 @@ class StoreTest {
         assertTrue(store.messages(first).isEmpty())
         store.close()
     }
+    @Test fun promptsKeepTheirOrderAndMove() {
+        val store = store()
+        store.savePrompt("b", "2"); store.savePrompt("a", "1"); store.savePrompt("c", "3")
+        assertEquals(listOf("b", "a", "c"), store.prompts().map { it.first })
+        assertTrue(store.movePrompt("c", -1))
+        assertEquals(listOf("b", "c", "a"), store.prompts().map { it.first })
+        assertFalse(store.movePrompt("b", -1))
+        assertFalse(store.movePrompt("a", 1))
+        store.close()
+    }
+    @Test fun versionOneDatabaseUpgradesWithPromptsAlphabetical() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.deleteDatabase("blindpilot.db")
+        context.openOrCreateDatabase("blindpilot.db", Context.MODE_PRIVATE, null).use { db ->
+            db.execSQL("CREATE TABLE accounts(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE profiles(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE conversations(id TEXT PRIMARY KEY,title TEXT NOT NULL,account_id TEXT NOT NULL,profile_id TEXT NOT NULL,updated INTEGER NOT NULL,draft TEXT NOT NULL DEFAULT '')")
+            db.execSQL("CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,attachments TEXT NOT NULL,state TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE prompts(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL)")
+            db.execSQL("INSERT INTO prompts VALUES('1','zeta','z'),('2','alpha','a'),('3','mid','m')")
+            db.execSQL("INSERT INTO conversations VALUES('c','Kept','a','p',1,'draft')")
+            db.version = 1
+        }
+        val store = Store(context, MemorySecrets())
+        assertEquals(listOf("alpha" to "a", "mid" to "m", "zeta" to "z"), store.prompts())
+        assertEquals("draft", store.conversation("c")!!.draft)
+        store.savePrompt("new", "n")
+        assertEquals("new", store.prompts().last().first)
+        store.close()
+    }
     @Test fun updatePromptRenamesAndEditsBody() {
         val store = store()
         store.savePrompt("Old title", "old body")

@@ -23,7 +23,7 @@ class TaskService : Service() {
         val stop = PendingIntent.getService(this, 1, Intent(this, TaskService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val notification = Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("BlindPilot task running").setContentText("Choose Stop to end it. Completed actions are not undone.")
+            .setContentTitle("BlindPilot is working").setContentText("Choose Stop to end every running task. Completed actions are not undone.")
             .setOngoing(true).setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build()).build()
         if (Build.VERSION.SDK_INT >= 34) startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -39,17 +39,20 @@ class TaskService : Service() {
         private const val CHANNEL = "tasks"
         private const val ACTION_STOP = "org.blindpilot.android.STOP"
         private const val ACTION_FINISH = "org.blindpilot.android.FINISH"
-        @Volatile private var active: Cancellation? = null
+        /** Running tasks; the value is true for one that operates the device. */
+        private val active = java.util.concurrent.ConcurrentHashMap<Cancellation, Boolean>()
 
-        fun start(context: Context, cancellation: Cancellation) {
-            active = cancellation
+        fun start(context: Context, cancellation: Cancellation, deviceControl: Boolean = false) {
+            active[cancellation] = deviceControl
             // The in-app Stop control still works if Android refuses a background start.
             runCatching { context.startForegroundService(Intent(context, TaskService::class.java)) }
         }
-        fun stop(context: Context) {
-            active = null
-            runCatching { context.startForegroundService(Intent(context, TaskService::class.java).setAction(ACTION_FINISH)) }
+        fun stop(context: Context, cancellation: Cancellation) {
+            active.remove(cancellation)
+            if (active.isEmpty()) runCatching { context.startForegroundService(Intent(context, TaskService::class.java).setAction(ACTION_FINISH)) }
         }
-        fun cancelActive() { active?.cancel() }
+        fun cancelActive() { active.keys.forEach { it.cancel() } }
+        /** Losing the accessibility service ends device control, not other chats. */
+        fun cancelDeviceControl() { active.filterValues { it }.keys.forEach { it.cancel() } }
     }
 }

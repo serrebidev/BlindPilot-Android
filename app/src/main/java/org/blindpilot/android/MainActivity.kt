@@ -52,12 +52,22 @@ class MainActivity : Activity() {
     private lateinit var composer: EditText
     private lateinit var deviceActions: CheckBox
     private var rows = listOf<MessageRow>()
+    /** [rows] plus the transient Thinking row; list positions index this. */
+    private var shown = listOf<MessageRow>()
     private var accounts = listOf<Account>()
     private var seenRevision = -1
     private val listener: () -> Unit = { refresh() }
     private var conversationId: String
         get() = prefs.getString("conversation", "").orEmpty()
         set(value) { prefs.edit().putString("conversation", value).apply() }
+    /** Chats kept at hand, in order, like desktop Chat tabs. Deleted conversations drop out. */
+    private var openChats: List<String>
+        get() {
+            val existing = store.conversations().map { it.id }.toSet()
+            return prefs.getString("open_chats", "").orEmpty().split(',').filter { it in existing }
+        }
+        set(value) { prefs.edit().putString("open_chats", value.distinct().joinToString(",")).apply() }
+    private fun keepOpen(id: String) { if (id.isNotEmpty() && id !in openChats) openChats = openChats + id }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,6 +78,7 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("asked_notifications", true).apply()
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         }
+        keepOpen(conversationId)
         openFromIntent(intent)
         if (savedInstanceState == null && pref(ChatController.PREF_CHECK_UPDATES)) checkForUpdates(quiet = true)
     }
@@ -88,7 +99,7 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad); fitsSystemWindows = true }
         heading = TextView(this).apply { textSize = 22f; isAccessibilityHeading = true }
         root.addView(heading)
-        root.addView(row(button("Conversations") { showConversations() }, button("New chat") { newChat() }, button("Menu") { showMenu() }))
+        root.addView(row(button("Conversations") { showConversations() }, button("Open chats") { showOpenChats() }, button("New chat") { newChat() }, button("Menu") { showMenu() }))
         accountButton = button("Account") { chooseAccount() }
         profileButton = button("Profile") { chooseProfile() }
         modelButton = button("Model") { chooseModel() }
@@ -155,8 +166,7 @@ class MainActivity : Activity() {
     private fun say(message: String) = controller.updateStatus(message)
     private fun ui(block: () -> Unit) = runOnUiThread { if (!isDestroyed) block() }
     private fun task(label: String, operation: (Cancellation) -> String) {
-        if (controller.busy) say("Another task is running. Choose Stop or wait for it to finish.")
-        else controller.beginOperation(label, operation)
+        try { controller.beginOperation(label, operation) } catch (e: IllegalStateException) { say(e.message ?: "Another task is running.") }
     }
 
     private fun refresh() {
@@ -168,8 +178,14 @@ class MainActivity : Activity() {
         accountButton.text = "Account: ${account?.name ?: "none"}"
         modelButton.text = "Model: ${account?.let { modelName(it) }?.ifBlank { null } ?: "not chosen"}"
         profileButton.text = "Profile: ${currentProfile().name}"
+        controller.viewing = conversationId
         val latest = if (conversation == null) emptyList() else store.rows(conversation.id)
-        if (latest != rows) { rows = latest; adapter.clear(); adapter.addAll(rows.map(::summary)) }
+        val thinking = conversation?.let { controller.thinking(it.id) }
+        val display = if (thinking == null) latest else latest.flatMap {
+            if (it.id != thinking.first) listOf(it)
+            else listOf(MessageRow(THINKING_ROW, ChatMessage("thinking", thinking.second), if (it.state == "streaming") "streaming" else "complete"), it)
+        }
+        if (latest != rows || display != shown) { rows = latest; shown = display; adapter.clear(); adapter.addAll(shown.map(::summary)) }
         if (statusView.text.toString() != controller.status) statusView.text = controller.status
         attachmentsView.text = if (pending.isEmpty()) "No attachments" else "Attachments: " + pending.joinToString { it.name }
     }
@@ -184,6 +200,11 @@ class MainActivity : Activity() {
         val state = row.state
         val who = when (message.role) { "user" -> "You"; "assistant" -> "Assistant"; "system" -> "Summary"; else -> message.role }
         val note = when (state) { "streaming" -> " (writing)"; "interrupted" -> " (interrupted)"; "error" -> " (error)"; else -> "" }
+        if (message.role == "thinking") {
+            // Thinking runs longer than the answer; the row says how much, and opening it reads it.
+            val words = message.content.split(Regex("\\s+")).count { it.isNotEmpty() }
+            return "Thinking$note: $words ${if (words == 1) "word" else "words"}. Open to read."
+        }
         val files = if (message.attachments.isEmpty()) "" else " Attachments: " + message.attachments.joinToString { it.name } + "."
         val text = message.content.ifBlank { "No text yet." }
         val preview = if (text.length <= 400) text else text.take(400) + "… Open to read all ${text.length} characters."
@@ -202,7 +223,7 @@ class MainActivity : Activity() {
     }
 
     private fun send() {
-        if (controller.busy) return say("A task is already running. Choose Stop first.")
+        if (controller.running(conversationId)) return say("This chat is already working. Choose Stop first, or open another chat.")
         val text = composer.text.toString().trim()
         if (text.isEmpty() && pending.isEmpty()) { composer.requestFocus(); return say("Write a message first.") }
         reloadAccounts()
@@ -210,6 +231,7 @@ class MainActivity : Activity() {
         if (account.model.isBlank() && account.provider != "hermes") return say("Choose a model first with the Model button.")
         val profile = currentProfile()
         if (conversationId.isEmpty()) conversationId = store.newConversation(text.lineSequence().first().take(60).ifBlank { "Attachment" }, account.id, profile.id)
+        keepOpen(conversationId)
         val history = store.rows(conversationId).filter { it.state == "complete" }.map { it.message }
         val request = ChatRequest(account, profile, history + ChatMessage("user", text, pending.toList()))
         try { controller.send(conversationId, request, deviceActions.isChecked) } catch (e: Exception) { return say(ChatController.safeError(e)) }
@@ -222,7 +244,16 @@ class MainActivity : Activity() {
         refresh()
     }
 
-    private fun stop() { if (controller.busy) controller.stop() else say("Nothing is running.") }
+    private fun stop() = when {
+        controller.running(conversationId) -> controller.stop(conversationId)
+        controller.operationRunning -> controller.stop(ChatController.OPERATION)
+        controller.busy -> say("Nothing is running in this chat. ${othersWorking()} Open that chat to stop it, or use Stop in the notification to end everything.")
+        else -> say("Nothing is running.")
+    }
+    private fun othersWorking(): String {
+        val count = (controller.runningChats() - conversationId).size
+        return if (count == 1) "1 other chat is working." else "$count other chats are working."
+    }
 
     private fun savePromptAndSend() {
         val text = composer.text.toString().trim()
@@ -234,17 +265,27 @@ class MainActivity : Activity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (event.isCtrlPressed) when (keyCode) {
             KeyEvent.KEYCODE_ENTER -> { send(); return true }
-            KeyEvent.KEYCODE_N -> { newChat(); return true }
+            KeyEvent.KEYCODE_N, KeyEvent.KEYCODE_T -> { newChat(); return true }
+            KeyEvent.KEYCODE_W -> { closeChat(); return true }
             KeyEvent.KEYCODE_L -> { showConversations(); return true }
             KeyEvent.KEYCODE_M -> { showMenu(); return true }
             KeyEvent.KEYCODE_R -> { if (event.isShiftPressed) repeatAnnouncement() else jumpToLatest(); return true }
         }
-        if (keyCode == KeyEvent.KEYCODE_ESCAPE && controller.busy) { stop(); return true }
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE && (controller.running(conversationId) || controller.operationRunning)) { stop(); return true }
         return super.onKeyDown(keyCode, event)
     }
 
+    // Caught before views see it: focus navigation would otherwise take Tab.
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_TAB && event.isCtrlPressed) {
+            if (event.action == KeyEvent.ACTION_DOWN) cycleChat(if (event.isShiftPressed) -1 else 1)
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     private fun openMessage(position: Int) {
-        val message = rows.getOrNull(position)?.message ?: return
+        val message = shown.getOrNull(position)?.message ?: return
         val body = TextView(this).apply {
             text = message.content; setTextIsSelectable(true); textSize = 18f; setPadding(dp(16), dp(8), dp(16), dp(8))
             Linkify.addLinks(this, Linkify.WEB_URLS)
@@ -255,7 +296,7 @@ class MainActivity : Activity() {
         if (links.isNotEmpty()) box.addView(button("Links (${links.size})") { pick("Links", links) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(links[it]))) } })
         if (code.isNotEmpty()) box.addView(button("Code blocks (${code.size})") { pick("Code blocks", code.mapIndexed { i, c -> "Block ${i + 1}: " + c.lineSequence().first().take(80) }) { copy(code[it], "Code block") } })
         box.addView(body)
-        AlertDialog.Builder(this).setTitle(if (message.role == "user") "Your message" else "Assistant message")
+        AlertDialog.Builder(this).setTitle(when (message.role) { "user" -> "Your message"; "thinking" -> "Thinking"; "system" -> "Summary"; else -> "Assistant message" })
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Close", null)
             .setNeutralButton("Copy") { _, _ -> copy(message.content, "Message") }
@@ -292,10 +333,10 @@ class MainActivity : Activity() {
     }
 
     private fun messageActions(position: Int): List<Pair<String, () -> Unit>> {
-        val row = rows.getOrNull(position) ?: return emptyList()
+        val row = shown.getOrNull(position) ?: return emptyList()
         val text = row.message.content
         val actions = mutableListOf<Pair<String, () -> Unit>>("Read all" to { openMessage(position) }, "Copy" to { copy(text, "Message") })
-        if (row.state == "streaming") return actions
+        if (row.state == "streaming" || row.message.role == "thinking") return actions
         if (row.message.role == "assistant") {
             actions += "Regenerate" to { regenerate(row) }
             actions += "Retry from here" to { rows.lastOrNull { it.id < row.id && it.message.role == "user" }?.let(::retryFrom) ?: say("There is no message of yours before this response.") }
@@ -345,7 +386,6 @@ class MainActivity : Activity() {
 
     /** New conversation with the history before [user], and [user]'s text and attachments back in the composer. Nothing is sent. */
     private fun retryFrom(user: MessageRow) {
-        if (controller.busy) return say("A task is already running. Choose Stop first.")
         val source = conversation() ?: return
         val id = store.newConversation("${source.title} (retry)", source.accountId, source.profileId)
         rows.filter { it.id < user.id }.forEach { store.addMessage(id, it.message, it.state) }
@@ -359,11 +399,11 @@ class MainActivity : Activity() {
     }
 
     private fun jumpToLatest() {
-        val index = rows.indexOfLast { it.message.role == "assistant" }
+        val index = shown.indexOfLast { it.message.role == "assistant" }
         if (index < 0) return say("No responses yet in this conversation.")
         messagesList.requestFocus()
         messagesList.setSelection(index)
-        say(summary(rows[index]))
+        say(summary(shown[index]))
     }
 
     /** Re-sets the status text so the live region speaks it again. */
@@ -409,7 +449,7 @@ class MainActivity : Activity() {
 
     /** Answers [user] again. Later messages are removed only after confirmation. */
     private fun answer(user: MessageRow) {
-        if (controller.busy) return say("A task is already running. Choose Stop first.")
+        if (controller.running(conversationId)) return say("This chat is already working. Choose Stop first.")
         val later = rows.count { it.id > user.id }
         val run = {
             store.deleteMessagesAfter(conversationId, user.id)
@@ -432,7 +472,7 @@ class MainActivity : Activity() {
     }
 
     private fun editMessage(row: MessageRow, resend: Boolean) {
-        if (controller.busy) return say("A task is already running. Choose Stop first.")
+        if (controller.running(conversationId)) return say("This chat is already working. Choose Stop first.")
         val field = input(row.message.content, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES).apply { minLines = 3 }
         form(if (resend) "Edit and resend" else "Edit message", listOf(labeled("Message text", field))) {
             val text = field.text.toString().trim()
@@ -513,7 +553,7 @@ class MainActivity : Activity() {
             "Copy" to { copyConversation(chosen.id) },
             "Delete" to { confirm("Delete ${chosen.title}? This cannot be undone.") { store.deleteConversation(chosen.id); refresh(); say("Conversation deleted") } },
         )
-        searchList("Conversations", all.map { it.title }, "New chat" to ::newChat,
+        searchList("Conversations", all.map { it.title + if (controller.running(it.id)) ", working" else "" }, "New chat" to ::newChat,
             "Search messages" to { textPrompt("Search messages", "") { query -> searchMessages(query) } },
             actions = { actions(all[it]) }) { openConversation(all[it].id) }
     }
@@ -528,9 +568,52 @@ class MainActivity : Activity() {
     private fun openConversation(id: String) {
         if (conversationId.isNotEmpty()) store.setDraft(conversationId, composer.text.toString())
         conversationId = id
+        keepOpen(id)
         composer.setText(conversation()?.draft.orEmpty())
         refresh()
-        say("Opened ${heading.text}")
+        val open = openChats
+        val working = if (controller.running(id)) ", working" else ""
+        say("Opened ${heading.text}$working" + if (open.size > 1) ", chat ${open.indexOf(id) + 1} of ${open.size}" else "")
+    }
+
+    // Open chats: desktop's Chat tabs. Each chat can run its own task while you read or write in another.
+
+    private fun cycleChat(step: Int) {
+        val open = openChats
+        if (open.isEmpty() || open == listOf(conversationId)) return say("No other open chats. Open one from Conversations.")
+        val index = open.indexOf(conversationId)
+        openConversation(if (index < 0) (if (step > 0) open.first() else open.last()) else open[(index + step).mod(open.size)])
+    }
+
+    private fun closeChat() {
+        if (conversationId.isEmpty()) return say("This chat is not saved yet, so there is nothing to close.")
+        val open = openChats
+        val index = open.indexOf(conversationId).coerceAtLeast(0)
+        val note = if (controller.running(conversationId)) " It keeps working; reopen it from Conversations." else ""
+        store.setDraft(conversationId, composer.text.toString())
+        val rest = open - conversationId
+        openChats = rest
+        if (rest.isEmpty()) {
+            conversationId = ""
+            composer.setText("")
+            refresh()
+            say("Chat closed.$note New conversation")
+        } else {
+            openConversation(rest[index.coerceAtMost(rest.size - 1)])
+            say("Chat closed.$note Now in ${heading.text}")
+        }
+    }
+
+    private fun showOpenChats() {
+        val open = openChats
+        if (open.isEmpty()) return say("No open chats. Open one from Conversations.")
+        val titles = store.conversations().associate { it.id to it.title }
+        fun label(id: String) = (titles[id] ?: "Chat") + (if (id == conversationId) ", current" else "") + (if (controller.running(id)) ", working" else "")
+        searchList("Open chats", open.map(::label), "New chat" to ::newChat,
+            actions = { i -> listOf<Pair<String, () -> Unit>>(
+                "Switch to" to { openConversation(open[i]) },
+                "Close" to { if (open[i] == conversationId) closeChat() else { openChats = openChats - open[i]; say("Chat closed") } },
+            ) }) { openConversation(open[it]) }
     }
 
     private var exportId = ""
@@ -556,6 +639,7 @@ class MainActivity : Activity() {
 
     private fun showMenu() {
         val entries = listOf<Pair<String, () -> Unit>>(
+            "Open chats" to ::showOpenChats, "Next chat" to { cycleChat(1) }, "Previous chat" to { cycleChat(-1) }, "Close chat" to ::closeChat,
             "Accounts" to ::showAccounts, "Profiles" to ::showProfiles, "On-device models" to ::showLocalModels,
             "Hermes sessions" to ::showHermesSessions, "Hermes commands" to ::showHermesCommands,
             "Rename conversation" to { conversation()?.let { c -> textPrompt("Conversation title", c.title) { store.rename(c.id, it) } } ?: say("Open a conversation first.") },
@@ -581,10 +665,15 @@ class MainActivity : Activity() {
             if (index == prompts.size) {
                 val body = composer.text.toString().trim()
                 if (body.isEmpty()) say("Write the prompt in the message field first.") else textPrompt("Prompt title", "") { store.savePrompt(it, body); say("Prompt saved") }
-            } else pick(prompts[index].first, listOf("Insert", "Edit", "Delete")) { action ->
+            } else pick(prompts[index].first, listOf("Insert", "Edit", "Move up", "Move down", "Delete")) { action ->
                 when (action) {
                     0 -> { composer.text.insert(composer.selectionStart.coerceAtLeast(0), prompts[index].second); composer.requestFocus() }
                     1 -> editPrompt(prompts[index])
+                    2, 3 -> {
+                        val up = action == 2
+                        if (store.movePrompt(prompts[index].first, if (up) -1 else 1)) say("Moved to ${(if (up) index else index + 2)} of ${prompts.size}")
+                        else say(if (up) "Already first" else "Already last")
+                    }
                     else -> { store.deletePrompt(prompts[index].first); say("Prompt deleted") }
                 }
             }
@@ -1088,7 +1177,7 @@ class MainActivity : Activity() {
             labeled("Account and model", account), labeled("Question", question))) {
             val text = question.text.toString().trim()
             if (text.isEmpty()) return@form "Enter a question."
-            if (controller.busy) return@form "Another task is running. Choose Stop or wait for it to finish."
+            if (controller.operationRunning) return@form "Another task is running. Choose Stop or wait for it to finish."
             val chosen = choices[account.selectedItemPosition].copy(customBody = "{}")
             task("Asking aside. Choose Stop to cancel.") { cancel ->
                 val answer = controller.backend(chosen).generate(ChatRequest(chosen, profile, history + ChatMessage("user", text)), cancel) {}
@@ -1166,6 +1255,8 @@ class MainActivity : Activity() {
             R.id.item_action_11, R.id.item_action_12, R.id.item_action_13, R.id.item_action_14, R.id.item_action_15)
         private val MODEL_SORTS = listOf("A to Z", "Z to A", "Newest first", "Oldest first")
         const val SAMSUNG_PENDING = "Samsung Galaxy AI needs Samsung's partner SDK. Your registration is pending approval. This account type becomes available in an update after Samsung grants access."
+        /** List id of the transient Thinking row; stored message ids are positive. */
+        private const val THINKING_ROW = -1L
         private val HELP = """
             BlindPilot chats with cloud AI services, a remote Hermes agent, and models that run on this tablet.
 
@@ -1181,7 +1272,7 @@ class MainActivity : Activity() {
 
             Retry from here: on your message, or on a response (meaning your message before it), starts a new conversation titled with (retry), keeps the history before that message, and puts the message and its attachments back in the composer without sending.
 
-            Saved prompts: Prompts lists your prompts with Insert, Edit, and Delete. Edit changes the title and text. The Save as prompt and send button next to Send asks for a title, saves the current message as a prompt, then sends it.
+            Saved prompts: Prompts lists your prompts in your order, with Insert, Edit, Move up, Move down, and Delete. Edit changes the title and text. The Save as prompt and send button next to Send asks for a title, saves the current message as a prompt, then sends it.
 
             Finding conversations: the Conversations list Filter matches titles. Its Search messages button searches message text across all conversations and opens the one you choose.
 
@@ -1193,7 +1284,11 @@ class MainActivity : Activity() {
 
             Compact conversation: in the Menu. Summarizes all but the newest six messages into a new conversation, so a long chat fits the model again. The original stays unchanged.
 
-            Stop ends the current task. While a task runs, a notification also offers Stop. Failed connections and busy services are retried at most twice, never after the answer has started.
+            Open chats: like tabs. Every conversation you open or start stays in Open chats until you close it. Each chat can work on its own answer while you read or write in another; when one finishes off screen, the status names it. Control+Tab and Control+Shift+Tab move to the next and previous open chat, Control+W closes the current one without deleting it, and the Open chats button lists them with Switch to and Close. Device control, on-device models, and Hermes run one at a time.
+
+            Thinking: when a model shares its thinking, a Thinking row appears before the answer, says how many words it has, and opens to read or copy. It is said once when it starts, never read aloud as it streams, and it is not saved.
+
+            Stop ends this chat's task. While tasks run, a notification offers Stop for all of them. Failed connections and busy services are retried at most twice, never after the answer has started.
 
             Preferences: in the Menu. Read back each message when it is sent, sounds for sent, answered and failed, a notification when a task finishes while BlindPilot is in the background, and checking for updates at startup.
 
@@ -1205,7 +1300,7 @@ class MainActivity : Activity() {
 
             Reporting a problem: open Menu, then Report an issue on GitHub, and type a title and a description. Open GitHub shows GitHub's new issue page with both filled in and your BlindPilot version and device added. Sign in on GitHub and press Create.
 
-            Keyboard: Control+Enter sends. Control+N starts a new chat. Control+L lists conversations. Control+M opens the menu. Control+R jumps to the latest response. Control+Shift+R repeats the last announcement. Escape stops a running task.
+            Keyboard: Control+Enter sends. Control+N or Control+T starts a new chat. Control+Tab and Control+Shift+Tab switch open chats. Control+W closes the current chat. Control+L lists conversations. Control+M opens the menu. Control+R jumps to the latest response. Control+Shift+R repeats the last announcement. Escape stops this chat's task.
         """.trimIndent()
     }
 }

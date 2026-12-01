@@ -51,7 +51,7 @@ class KeystoreSecrets(context: Context) : Secrets {
 data class MessageRow(val id:Long,val message:ChatMessage,val state:String)
 data class Conversation(val id:String,val title:String,val accountId:String,val profileId:String,val updated:Long,val draft:String)
 
-class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(context)) : SQLiteOpenHelper(context,"blindpilot.db",null,1) {
+class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(context)) : SQLiteOpenHelper(context,"blindpilot.db",null,2) {
     private val files = context.filesDir
     override fun onCreate(db:SQLiteDatabase) {
         db.execSQL("CREATE TABLE accounts(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
@@ -59,9 +59,16 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
         db.execSQL("CREATE TABLE conversations(id TEXT PRIMARY KEY,title TEXT NOT NULL,account_id TEXT NOT NULL,profile_id TEXT NOT NULL,updated INTEGER NOT NULL,draft TEXT NOT NULL DEFAULT '')")
         db.execSQL("CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,attachments TEXT NOT NULL,state TEXT NOT NULL)")
         db.execSQL("CREATE INDEX messages_conversation ON messages(conversation_id,id)")
-        db.execSQL("CREATE TABLE prompts(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE prompts(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0)")
     }
-    override fun onUpgrade(db:SQLiteDatabase,oldVersion:Int,newVersion:Int) { error("Unsupported database upgrade") }
+    // Runs inside SQLiteOpenHelper's transaction, so a failed step leaves version 1 intact.
+    override fun onUpgrade(db:SQLiteDatabase,oldVersion:Int,newVersion:Int) {
+        if(oldVersion<2) {
+            // Version 2: prompts keep the order you give them; existing ones start alphabetical, as they were shown.
+            db.execSQL("ALTER TABLE prompts ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("UPDATE prompts SET position=(SELECT COUNT(*) FROM prompts p WHERE p.title<prompts.title OR (p.title=prompts.title AND p.rowid<prompts.rowid))")
+        }
+    }
     fun recoverInterrupted() { writableDatabase.execSQL("UPDATE messages SET state='interrupted' WHERE state='streaming'") }
     fun saveAccount(account:Account) {
         val json = JSONObject().put("name",account.name).put("provider",account.provider).put("baseUrl",account.baseUrl)
@@ -111,10 +118,24 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
         val db=writableDatabase; db.beginTransaction()
         try { db.delete("messages","conversation_id=?",arrayOf(id)); db.delete("conversations","id=?",arrayOf(id)); db.setTransactionSuccessful() } finally { db.endTransaction() }
     }
-    fun savePrompt(title:String,body:String) { writableDatabase.insertOrThrow("prompts",null,ContentValues().apply { put("id",UUID.randomUUID().toString());put("title",title);put("body",body) }) }
-    fun prompts():List<Pair<String,String>> = readableDatabase.rawQuery("SELECT title,body FROM prompts ORDER BY title",null).use { c -> buildList { while(c.moveToNext()) add(c.getString(0) to c.getString(1)) } }
+    fun savePrompt(title:String,body:String) {
+        val next=readableDatabase.rawQuery("SELECT COALESCE(MAX(position)+1,0) FROM prompts",null).use { it.moveToFirst(); it.getInt(0) }
+        writableDatabase.insertOrThrow("prompts",null,ContentValues().apply { put("id",UUID.randomUUID().toString());put("title",title);put("body",body);put("position",next) })
+    }
+    fun prompts():List<Pair<String,String>> = readableDatabase.rawQuery("SELECT title,body FROM prompts ORDER BY position,title",null).use { c -> buildList { while(c.moveToNext()) add(c.getString(0) to c.getString(1)) } }
     fun deletePrompt(title:String) { writableDatabase.delete("prompts","title=?",arrayOf(title)) }
     fun updatePrompt(oldTitle:String,title:String,body:String) { writableDatabase.update("prompts",ContentValues().apply { put("title",title);put("body",body) },"title=?",arrayOf(oldTitle)) }
+    /** Moves the prompt titled [title] [step] places; returns false at either end. */
+    fun movePrompt(title:String,step:Int):Boolean {
+        val order=readableDatabase.rawQuery("SELECT id,title FROM prompts ORDER BY position,title",null).use { c -> buildList { while(c.moveToNext()) add(c.getString(0) to c.getString(1)) } }.toMutableList()
+        val from=order.indexOfFirst { it.second==title }
+        val to=from+step
+        if(from<0 || to !in order.indices) return false
+        order.add(to,order.removeAt(from))
+        val db=writableDatabase; db.beginTransaction()
+        try { order.forEachIndexed { i,(id,_) -> db.update("prompts",ContentValues().apply { put("position",i) },"id=?",arrayOf(id)) }; db.setTransactionSuccessful() } finally { db.endTransaction() }
+        return true
+    }
     private fun escapeLike(s:String)=s.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")
     private fun attachmentsJson(list:List<Attachment>)=JSONArray().apply { list.forEach { put(JSONObject().put("name",it.name).put("mimeType",it.mimeType).put("path",it.path)) } }
     private fun parseAttachments(s:String):List<Attachment> { val a=JSONArray(s);return List(a.length()) { val j=a.getJSONObject(it); Attachment(j.getString("name"),j.getString("mimeType"),File(j.getString("path")).canonicalPath.also { path -> require(path.startsWith(files.canonicalPath+File.separator)) { "Invalid stored attachment" } }) } }

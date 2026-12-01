@@ -20,6 +20,7 @@ import org.blindpilot.android.backends.ChatGptAuth
 import org.blindpilot.android.core.*
 import org.blindpilot.android.data.Store
 import org.blindpilot.android.local.LocalBackend
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -28,17 +29,29 @@ import java.util.concurrent.TimeUnit
 class ChatController private constructor(private val context:Context) {
     val store = Store(context)
     val preferences = context.getSharedPreferences("settings",Context.MODE_PRIVATE)
-    val executor = Executors.newSingleThreadExecutor()
+    val executor = Executors.newCachedThreadPool()
     val main = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
-    private var cancellation:Cancellation? = null
+    /** Running work keyed by conversation id, or [OPERATION] for work outside a chat. */
+    private class Task(val cancellation:Cancellation,val exclusive:Boolean)
+    private val tasks = ConcurrentHashMap<String,Task>()
+    private val chatStatus = ConcurrentHashMap<String,String>()
+    /** Thinking behind each chat's latest response. Shown, never saved, replaced by the next turn. */
+    private class Thinking(val responseId:Long) { val text=StringBuilder() }
+    private val thinking = ConcurrentHashMap<String,Thinking>()
     private val local by lazy { LocalBackend(context) }
     // One instance keeps model metadata from the last model list for capability checks.
     private val cloud by lazy { CloudBackend(chatGptToken={ a,c -> auth.accessToken(a,c) }) }
-    @Volatile var busy = false; private set
+    val busy get() = tasks.isNotEmpty()
+    fun running(conversationId:String) = conversationId.isNotEmpty() && tasks.containsKey(conversationId)
+    fun runningChats():Set<String> = tasks.keys - OPERATION
+    val operationRunning get() = tasks.containsKey(OPERATION)
+    /** The status line speaks for the chat on screen; other chats keep theirs in [statusOf]. */
     @Volatile var status = "Ready"; private set
+    @Volatile var viewing = ""
+    fun statusOf(conversationId:String) = chatStatus[conversationId]
+    fun thinking(conversationId:String):Pair<Long,String>? = thinking[conversationId]?.let { t -> t.responseId to synchronized(t.text) { t.text.toString() } }
     @Volatile var revision = 0; private set
-    @Volatile var activeConversation = ""; private set
     @Volatile var pending:PendingQuestion? = null; private set
     /** True while the main screen is showing; finished tasks notify only when it is not. */
     @Volatile var foreground = false
@@ -65,11 +78,19 @@ class ChatController private constructor(private val context:Context) {
     fun listen(listener:()->Unit) { listeners.add(listener) }
     fun unlisten(listener:()->Unit) { listeners.remove(listener) }
     private fun changed() { main.post { listeners.forEach { it() } } }
-    fun stop() { cancellation?.cancel(); pending?.answer(null); status="Stopping"; changed() }
-    fun backend(account:Account):ChatBackend = when(account.provider) {
+    /** Stops everything, as the notification's Stop does. */
+    fun stop() { tasks.values.forEach { it.cancellation.cancel() }; pending?.answer(null); status="Stopping"; changed() }
+    /** Stops one chat's task, or [OPERATION]. */
+    fun stop(key:String) {
+        val task=tasks[key] ?: return
+        task.cancellation.cancel(); if(task.exclusive) pending?.answer(null)
+        chatStatus[key]="Stopping"; status="Stopping"; changed()
+    }
+    private fun chatStatus(conversationId:String,value:String) { chatStatus[conversationId]=value; if(conversationId==viewing) status=value; changed() }
+    fun backend(account:Account,cancel:Cancellation=Cancellation()):ChatBackend = when(account.provider) {
         "local" -> local
         "hermes" -> HermesBackend(onQuestion={ q ->
-            ask(q.text,q.choices,q.secret,cancellation ?: Cancellation(),q.multiSelect)
+            ask(q.text,q.choices,q.secret,cancel,q.multiSelect)
                 ?: if(q.kind.contains("approval")) "deny" else throw java.io.InterruptedIOException("Question cancelled")
         },onSession={ id ->
             val latest=store.accounts().find { it.id==account.id } ?: account
@@ -78,39 +99,64 @@ class ChatController private constructor(private val context:Context) {
         "samsung" -> throw IllegalStateException("Samsung SDK access is pending. This backend will be available after the authorized SDK is integrated.")
         else -> cloud
     }
+    /** Claims [key] for new work, or throws a message that says what is in the way. */
+    private fun claim(key:String,exclusive:Boolean):Cancellation = synchronized(tasks) {
+        check(!tasks.containsKey(key)) { if(key==OPERATION) "A task is already running" else "This chat is already working. Choose Stop first." }
+        check(tasks.values.none { it.exclusive }) { "Another task must finish first. Choose Stop or wait for it." }
+        check(!exclusive || tasks.isEmpty()) { "This runs on its own. Wait for the other chats to finish, or stop them." }
+        Cancellation().also { tasks[key]=Task(it,exclusive) }
+    }
     /** [saveUser] is false when answering a user message already stored, as in regenerate or resend. */
     fun send(conversationId:String,request:ChatRequest,deviceActions:Boolean,saveUser:Boolean=true) {
-        check(!busy) { "A task is already running" }
-        val cancel=Cancellation(); cancellation=cancel;busy=true;activeConversation=conversationId;status="Working";changed()
-        if(saveUser) store.addMessage(conversationId,request.messages.last())
-        val responseId=store.addMessage(conversationId,ChatMessage("assistant",""),"streaming")
-        executor.execute {
-            val text=StringBuilder();var savedAt=0L
-            try {
-                TaskService.start(context,cancel)
-                val backend=backend(request.account)
-                val events:(GenerationEvent)->Unit={ event ->
-                    if(event.text.isNotEmpty()) text.append(event.text)
-                    if(event.status.isNotEmpty()) { status=event.status;changed() }
-                    if(System.currentTimeMillis()-savedAt>750) { store.updateMessage(responseId,text.toString(),"streaming");savedAt=System.currentTimeMillis();changed() }
+        // Device control, the on-device model and Hermes questions each hold one shared resource, so they run alone.
+        val exclusive=deviceActions || request.account.provider in setOf("local","hermes","samsung")
+        val cancel=claim(conversationId,exclusive)
+        viewing=conversationId; thinking.remove(conversationId)
+        try {
+            if(saveUser) store.addMessage(conversationId,request.messages.last())
+            val responseId=store.addMessage(conversationId,ChatMessage("assistant",""),"streaming")
+            chatStatus(conversationId,"Working")
+            executor.execute { run(conversationId,responseId,request,deviceActions,cancel) }
+        } catch(e:Exception) { tasks.remove(conversationId); changed(); throw e }
+    }
+    private fun run(conversationId:String,responseId:Long,request:ChatRequest,deviceActions:Boolean,cancel:Cancellation) {
+        val text=StringBuilder();var savedAt=0L
+        try {
+            TaskService.start(context,cancel,deviceActions)
+            val backend=backend(request.account,cancel)
+            val events:(GenerationEvent)->Unit={ event ->
+                if(event.text.isNotEmpty()) text.append(event.text)
+                if(event.reasoning.isNotEmpty()) {
+                    val started=!thinking.containsKey(conversationId)
+                    val t=thinking.getOrPut(conversationId) { Thinking(responseId) }
+                    synchronized(t.text) { t.text.append(event.reasoning) }
+                    // Said once when it starts; the words are on screen to read, not streamed aloud.
+                    if(started) chatStatus(conversationId,"Thinking")
                 }
-                val result=if(deviceActions) {
-                    val service=DeviceAccessibilityService.current ?: error("Enable BlindPilot device assistance in Android Accessibility settings first.")
-                    ActionLoop(service,backend,{ description -> ask(description,listOf("Allow","Deny"),false,cancel)=="Allow" }).run(request,cancel,events)
-                } else backend.generate(request,cancel,events)
-                store.updateMessage(responseId,result,"complete")
-                status="Response complete"
-                finished(conversationId,true,status)
-            } catch(e:Exception) {
-                val stopped=cancel.cancelled
-                val message=if(stopped) "Stopped. Completed actions are not undone." else "Error: ${safeError(e)}"
-                store.updateMessage(responseId,if(text.isEmpty()) message else "$text\n\n$message",if(stopped) "interrupted" else "error")
-                status=if(stopped) "Stopped" else message
-                if(!stopped) finished(conversationId,false,message)
-            } finally {
-                TaskService.stop(context);busy=false;cancellation=null;revision++;changed()
+                if(event.status.isNotEmpty()) chatStatus(conversationId,event.status)
+                if(System.currentTimeMillis()-savedAt>750) { store.updateMessage(responseId,text.toString(),"streaming");savedAt=System.currentTimeMillis();changed() }
             }
+            val result=if(deviceActions) {
+                val service=DeviceAccessibilityService.current ?: error("Enable BlindPilot device assistance in Android Accessibility settings first.")
+                ActionLoop(service,backend,{ description -> ask(description,listOf("Allow","Deny"),false,cancel)=="Allow" }).run(request,cancel,events)
+            } else backend.generate(request,cancel,events)
+            store.updateMessage(responseId,result,"complete")
+            done(conversationId,"Response complete")
+            finished(conversationId,true,"Response complete")
+        } catch(e:Exception) {
+            val stopped=cancel.cancelled
+            val message=if(stopped) "Stopped. Completed actions are not undone." else "Error: ${safeError(e)}"
+            store.updateMessage(responseId,if(text.isEmpty()) message else "$text\n\n$message",if(stopped) "interrupted" else "error")
+            done(conversationId,if(stopped) "Stopped" else message)
+            if(!stopped) finished(conversationId,false,message)
+        } finally {
+            TaskService.stop(context,cancel);tasks.remove(conversationId);revision++;changed()
         }
+    }
+    /** A chat off screen announces its end by name, so a background result is not missed. */
+    private fun done(conversationId:String,value:String) {
+        chatStatus[conversationId]=value
+        status=if(conversationId==viewing) value else "${store.conversation(conversationId)?.title ?: "Another chat"}: $value"
     }
     fun ask(text:String,choices:List<String>,secret:Boolean,cancel:Cancellation,multiSelect:Boolean=false):String? {
         cancel.check()
@@ -128,9 +174,8 @@ class ChatController private constructor(private val context:Context) {
         } finally { pending=null;changed() }
     }
     fun beginOperation(label:String,operation:(Cancellation)->String) {
-        check(!busy) { "A task is already running" }
-        val cancel=Cancellation();cancellation=cancel;busy=true;status=label;changed()
-        executor.execute { try { status=operation(cancel) } catch(e:Exception) { status=if(cancel.cancelled) "Stopped" else "Error: ${safeError(e)}" } finally { busy=false;cancellation=null;revision++;changed() } }
+        val cancel=claim(OPERATION,exclusive=false);status=label;changed()
+        executor.execute { try { status=operation(cancel) } catch(e:Exception) { status=if(cancel.cancelled) "Stopped" else "Error: ${safeError(e)}" } finally { tasks.remove(OPERATION);revision++;changed() } }
     }
     fun updateStatus(value:String) { status=value;changed() }
     fun unloadLocal() = local.unload()
@@ -142,6 +187,8 @@ class ChatController private constructor(private val context:Context) {
         const val PREF_NOTIFY="notify_done"
         const val PREF_CHECK_UPDATES="check_updates"
         const val EXTRA_CONVERSATION="conversation"
+        /** Task key for work outside a chat: downloads, sign-in, compacting, asides. */
+        const val OPERATION="\u0000operation"
         private const val RESULTS="results"
         fun get(context:Context):ChatController = instance ?: synchronized(this) { instance ?: ChatController(context.applicationContext).also { instance=it } }
         fun safeError(error:Throwable):String {
