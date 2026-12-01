@@ -54,6 +54,8 @@ class CloudBackend(
     private val client: OkHttpClient = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS).retryOnConnectionFailure(false).followRedirects(false).build(),
     private val chatGptToken: ((Account, Cancellation) -> String)? = null,
+    /** First retry waits this long, the second twice as long. Tests pass 0. */
+    private val retryDelayMs: Long = 1000,
 ) : ChatBackend {
     private val modelMetadata = ConcurrentHashMap<String, JSONObject>()
 
@@ -71,7 +73,7 @@ class CloudBackend(
             cancellation.onCancel(call::cancel)
             val payload = call.execute().use { response ->
                 val body = response.body ?: throw IOException("The provider returned an empty response.")
-                if (!response.isSuccessful) throw failure(body.string(), response.code, account)
+                if (!response.isSuccessful) throw failure(body.string(), response.code, account, response.header("Retry-After"))
                 JSONObject(body.string())
             }
             val data = payload.optJSONArray("data") ?: payload.optJSONArray("models") ?: JSONArray()
@@ -101,7 +103,32 @@ class CloudBackend(
         return item.optLong("created").takeIf { it > 0 } ?: runCatching { java.time.Instant.parse(item.optString("created_at")).epochSecond }.getOrDefault(0)
     }
 
+    /**
+     * Retries a transient connection or service failure at most twice, with cancellable waits.
+     * Never after the provider sent anything: a replay could repeat text or a remote tool call.
+     */
     override fun generate(request: ChatRequest, cancellation: Cancellation, onEvent: (GenerationEvent) -> Unit): String {
+        for (attempt in 0..2) {
+            var started = false
+            try {
+                return attempt(request, cancellation) { started = true; onEvent(it) }
+            } catch (e: IOException) {
+                if (started || attempt == 2 || cancellation.cancelled) throw e
+                val status = (e as? ProviderException)?.status
+                if (e is ProviderException && status !in RETRY_STATUSES) throw e
+                if (e !is ProviderException && e !is java.net.ConnectException && e !is java.net.SocketTimeoutException) throw e
+                val retryAfter = (e as? ProviderException)?.retryAfterMs ?: 0
+                val delay = minOf(30_000L, maxOf(retryDelayMs * (attempt + 1), retryAfter))
+                onEvent(GenerationEvent(status = "Service unavailable. Retrying in ${(delay + 999) / 1000} seconds, retry ${attempt + 1} of 2."))
+                val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay)
+                while (System.nanoTime() < until) { cancellation.check(); Thread.sleep(minOf(100L, delay)) }
+                cancellation.check()
+            }
+        }
+        error("unreachable")
+    }
+
+    private fun attempt(request: ChatRequest, cancellation: Cancellation, onEvent: (GenerationEvent) -> Unit): String {
         cancellation.check()
         val account = request.account
         require(account.model.isNotBlank()) { "Choose a model before sending a message." }
@@ -181,7 +208,7 @@ class CloudBackend(
         }
         call.execute().use { response ->
             val responseBody = response.body ?: throw IOException("The provider returned an empty response.")
-            if (!response.isSuccessful) throw failure(responseBody.string(), response.code, account)
+            if (!response.isSuccessful) throw failure(responseBody.string(), response.code, account, response.header("Retry-After"))
             if (account.provider == "openrouter") {
                 val cache = response.header("X-OpenRouter-Cache-Status").orEmpty().uppercase()
                 if (response.header("X-OpenRouter-Cache-Age") != null || cache !in setOf("", "MISS", "BYPASS")) throw IOException("Cached OpenRouter response rejected.")
@@ -364,12 +391,28 @@ class CloudBackend(
         val url = citation.optString("url")
         if (url.startsWith("https://") || url.startsWith("http://")) sources.add(citation.optString("title").ifBlank { "Source" } + ": " + url)
     }
-    private fun failure(raw: String, status: Int?, account: Account): IOException {
+    private fun failure(raw: String, status: Int?, account: Account, retryAfter: String? = null): IOException {
         val payload = runCatching { JSONObject(raw) }.getOrNull()
         val error = payload?.optJSONObject("error") ?: payload
         val message = error?.optString("message")?.ifBlank { error.optString("detail") }?.ifBlank { error.optString("code") }
             ?.takeIf { it.isNotBlank() } ?: "The provider request failed."
         val safe = if (account.apiKey.isNotBlank()) message.replace(account.apiKey, "[redacted]") else message
-        return IOException((status?.let { "HTTP $it: " } ?: "") + safe.take(1000))
+        return ProviderException((status?.let { "HTTP $it: " } ?: "") + safe.take(1000), status, retryAfterMs(retryAfter))
+    }
+
+    companion object {
+        private val RETRY_STATUSES = setOf(408, 429, 500, 502, 503, 504)
+
+        /** Retry-After as seconds or an HTTP date; null when absent, invalid or in the past. */
+        fun retryAfterMs(value: String?): Long? {
+            val text = value?.trim().orEmpty()
+            if (text.isEmpty()) return null
+            text.toDoubleOrNull()?.let { return if (it.isFinite() && it >= 0) (it * 1000).toLong() else null }
+            val at = runCatching { java.time.ZonedDateTime.parse(text, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() }.getOrNull() ?: return null
+            return (at - System.currentTimeMillis()).takeIf { it >= 0 }
+        }
     }
 }
+
+/** A provider's refusal. [status] is the HTTP status, or null for an error inside a stream. */
+class ProviderException(message: String, val status: Int?, val retryAfterMs: Long?) : IOException(message)

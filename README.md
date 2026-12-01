@@ -16,7 +16,13 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - Device assistance: an opt-in accessibility service lets a model read the screen and propose one action at a time. You approve every action, and Stop is always available in the app and in the notification. Your screen reader stays on.
 - Profiles with system prompt, generation settings, and a default account and model. Conversation history with search, rename, export, and delete. Saved prompts.
 - Model lists sort A to Z, Z to A, newest first, or oldest first.
-- Screen reader actions: swipe up or down on a message or conversation in TalkBack or Backtalk to choose an action. Messages offer read all, copy, edit, edit and resend, resend, regenerate, save as prompt, new chat from here, share, links, code blocks, and delete. Conversations offer open, rename, export, and delete. Long press shows the same actions as a menu.
+- Ask aside: a separate question about the conversation so far, to any account and model. No tools, nothing saved.
+- Compact conversation: summarizes all but the newest six messages into a new conversation. The original stays unchanged.
+- Failed connections and busy services (HTTP 408, 429, 500, 502, 503, 504) are retried at most twice with cancellable waits, never after the answer has started.
+- Preferences: read back each sent message, sounds for sent, answered and failed, a notification when a task finishes in the background (choosing it opens that conversation), and update checks at startup.
+- Updates itself: Check for updates downloads the new version, checks it against the published SHA-256, and hands it to Android's installer. Accounts and conversations are kept.
+- Usage report: an OpenRouter account's usage, limit and balance.
+- Screen reader actions: swipe up or down on a message or conversation in TalkBack or Backtalk to choose an action. Messages offer read all, copy, edit, edit and resend, resend, regenerate, save as prompt, new chat from here, ask aside, share, links, code blocks, and delete. Conversations offer open, rename, export, and delete. Long press shows the same actions as a menu.
 
 Keyboard: Control+Enter sends, Control+N starts a new chat, Control+L lists conversations, Control+M opens the menu, and Escape stops a running task.
 

@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [35], manifest = Config.NONE)
 class CloudBackendTest {
     private lateinit var server: MockWebServer
-    private val backend = CloudBackend()
+    private val backend = CloudBackend(retryDelayMs = 0)
     @Before fun start() { server = MockWebServer(); server.start() }
     @After fun stop() { server.shutdown() }
     private fun account(mode: String = "chat_completions", provider: String = "openai_compatible") =
@@ -63,11 +63,31 @@ class CloudBackendTest {
     }
 
     @Test fun structuredErrorsInHttpAndStreamAreReported() {
-        server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":{"message":"Quota exceeded"}}"""))
+        // 429 is transient: the first try and both retries fail, then the error is reported.
+        repeat(3) { server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":{"message":"Quota exceeded"}}""")) }
         val http = assertThrows(IOException::class.java) { backend.generate(request(), Cancellation()) {} }
         assertTrue(http.message!!.contains("429")); assertTrue(http.message!!.contains("Quota exceeded"))
+        assertEquals(3, server.requestCount)
         server.enqueue(sse(event("""{"type":"error","error":{"message":"Overloaded"}}""")))
         assertTrue(assertThrows(IOException::class.java) { backend.generate(request(account("messages")), Cancellation()) {} }.message!!.contains("Overloaded"))
+        assertEquals("An error inside a stream is not retried", 4, server.requestCount)
+    }
+
+    @Test fun transientFailureIsRetriedOnlyBeforeOutput() {
+        server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
+        server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"Back"},"finish_reason":"stop"}]}"""))
+        val events = mutableListOf<GenerationEvent>()
+        assertEquals("Back", backend.generate(request(profile = Profile(streaming = false)), Cancellation(), events::add))
+        assertTrue(events.first().status.contains("retry 1 of 2"))
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Bad model"}}"""))
+        assertThrows(IOException::class.java) { backend.generate(request(), Cancellation()) {} }
+        assertEquals("A 400 is not retried", 3, server.requestCount)
+        // Text arrived, then the stream broke off: no replay, the partial answer stands.
+        server.enqueue(sse(event("""{"choices":[{"delta":{"content":"Part"}}]}""")))
+        assertThrows(IOException::class.java) { backend.generate(request(), Cancellation()) {} }
+        assertEquals(4, server.requestCount)
+        assertEquals(30_000L, CloudBackend.retryAfterMs("30"))
+        assertNull(CloudBackend.retryAfterMs("soon"))
     }
 
     @Test fun cancellationClosesBlockedNetworkRead() {

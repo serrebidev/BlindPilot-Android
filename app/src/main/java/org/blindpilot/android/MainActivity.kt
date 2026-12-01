@@ -26,6 +26,8 @@ import org.blindpilot.android.backends.CloudBackend
 import org.blindpilot.android.backends.HermesBackend
 import org.blindpilot.android.backends.ProviderCatalog
 import org.blindpilot.android.core.*
+import org.blindpilot.android.backends.UsageReport
+import android.media.ToneGenerator
 import org.blindpilot.android.data.Conversation
 import org.blindpilot.android.data.MessageRow
 import org.blindpilot.android.local.ModelCatalog
@@ -65,11 +67,15 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("asked_notifications", true).apply()
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         }
+        openFromIntent(intent)
+        if (savedInstanceState == null && pref(ChatController.PREF_CHECK_UPDATES)) checkForUpdates(quiet = true)
     }
 
-    override fun onResume() { super.onResume(); controller.listen(listener); reloadAccounts(); refresh() }
+    override fun onResume() { super.onResume(); controller.foreground = true; controller.listen(listener); reloadAccounts(); refresh() }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); openFromIntent(intent) }
     override fun onPause() {
         controller.unlisten(listener)
+        controller.foreground = false
         if (conversationId.isNotEmpty()) store.setDraft(conversationId, composer.text.toString())
         super.onPause()
     }
@@ -174,7 +180,7 @@ class MainActivity : Activity() {
     private fun summary(row: MessageRow): String {
         val message = row.message
         val state = row.state
-        val who = when (message.role) { "user" -> "You"; "assistant" -> "Assistant"; else -> message.role }
+        val who = when (message.role) { "user" -> "You"; "assistant" -> "Assistant"; "system" -> "Summary"; else -> message.role }
         val note = when (state) { "streaming" -> " (writing)"; "interrupted" -> " (interrupted)"; "error" -> " (error)"; else -> "" }
         val files = if (message.attachments.isEmpty()) "" else " Attachments: " + message.attachments.joinToString { it.name } + "."
         val text = message.content.ifBlank { "No text yet." }
@@ -205,6 +211,9 @@ class MainActivity : Activity() {
         val history = store.rows(conversationId).filter { it.state == "complete" }.map { it.message }
         val request = ChatRequest(account, profile, history + ChatMessage("user", text, pending.toList()))
         try { controller.send(conversationId, request, deviceActions.isChecked) } catch (e: Exception) { return say(ChatController.safeError(e)) }
+        controller.sound(ToneGenerator.TONE_PROP_BEEP)
+        // Confirms what dictation or a paste actually sent.
+        if (pref(ChatController.PREF_READ_BACK)) say("Sent: " + text.ifBlank { pending.joinToString { it.name } }.take(300))
         pending.clear()
         composer.setText("")
         store.setDraft(conversationId, "")
@@ -287,6 +296,7 @@ class MainActivity : Activity() {
             actions += "Save as prompt" to { textPrompt("Prompt title", text.lineSequence().first().take(60)) { store.savePrompt(it, text); say("Prompt saved") } }
         }
         actions += "New chat from here" to { branch(row) }
+        actions += "Ask aside" to { askAside(row) }
         actions += "Share" to { share(text) }
         val links = linksIn(text)
         if (links.isNotEmpty()) actions += "Links" to { pick("Links", links) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(links[it]))) } }
@@ -443,7 +453,9 @@ class MainActivity : Activity() {
             "Rename conversation" to { conversation()?.let { c -> textPrompt("Conversation title", c.title) { store.rename(c.id, it) } } ?: say("Open a conversation first.") },
             "Export conversation" to { if (conversationId.isEmpty()) say("Open a conversation first.") else export(conversationId) },
             "Delete conversation" to { conversation()?.let { c -> confirm("Delete ${c.title}? This cannot be undone.") { store.deleteConversation(c.id); newChat() } } ?: say("Open a conversation first.") },
-            "Device assistance" to ::showDeviceAssistance, "Help" to ::showHelp,
+            "Compact conversation" to ::compact, "Usage report" to ::showUsage,
+            "Device assistance" to ::showDeviceAssistance, "Preferences" to ::showPreferences,
+            "Check for updates" to { checkForUpdates(quiet = false) }, "Help" to ::showHelp,
             "Report an issue on GitHub" to ::showReportIssue, "About" to ::showAbout,
         )
         pick("Menu", entries.map { it.first }) { entries[it].second() }
@@ -842,6 +854,130 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("About BlindPilot").setView(scroll).setPositiveButton("Close", null).show()
     }
 
+    // Preferences, updates, usage, compact and Ask Aside
+
+    /** Every preference defaults on except sounds. */
+    private fun pref(key: String) = prefs.getBoolean(key, key != ChatController.PREF_SOUNDS)
+
+    private fun showPreferences() {
+        val options = listOf(
+            ChatController.PREF_READ_BACK to "Read back each message when it is sent",
+            ChatController.PREF_SOUNDS to "Play sounds when a message is sent, answered, or fails",
+            ChatController.PREF_NOTIFY to "Notify when a task finishes while BlindPilot is in the background",
+            ChatController.PREF_CHECK_UPDATES to "Check for updates at startup",
+        )
+        val boxes = options.map { (key, label) -> CheckBox(this).apply { text = label; isChecked = pref(key) } }
+        form("Preferences", boxes) {
+            prefs.edit().apply { options.forEachIndexed { i, (key, _) -> putBoolean(key, boxes[i].isChecked) } }.apply()
+            say("Preferences saved")
+            null
+        }
+    }
+
+    private val updater by lazy { Updater() }
+    private fun appVersion() = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "0"
+
+    /** [quiet] is the startup check: it says nothing unless an update exists. */
+    private fun checkForUpdates(quiet: Boolean) {
+        if (quiet) Thread {
+            runCatching { updater.check(appVersion(), Cancellation()) }.getOrNull()?.let { release -> ui { say("BlindPilot ${release.version} is available."); offerUpdate(release) } }
+        }.start()
+        else task("Checking for updates") { cancel ->
+            val release = updater.check(appVersion(), cancel)
+            if (release == null) "BlindPilot ${appVersion()} is the latest version."
+            else { ui { offerUpdate(release) }; "BlindPilot ${release.version} is available." }
+        }
+    }
+
+    private fun offerUpdate(release: Release) {
+        AlertDialog.Builder(this).setTitle("BlindPilot ${release.version} is available")
+            .setMessage(release.notes.ifBlank { "No release notes." }.take(4000) + "\n\nYou have ${appVersion()}. Your accounts and conversations are kept.")
+            .setPositiveButton("Download and install") { _, _ -> installUpdate(release) }
+            .setNegativeButton("Not now", null).show()
+    }
+
+    private fun installUpdate(release: Release) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this).setTitle("Allow BlindPilot to install updates")
+                .setMessage("Android asks once before an app may install its own updates. On the next screen, turn on Allow from this source, come back, and choose Check for updates again.")
+                .setPositiveButton("Open settings") { _, _ -> startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
+                .setNegativeButton("Cancel", null).show()
+            return
+        }
+        val context = applicationContext
+        task("Downloading BlindPilot ${release.version}. Choose Stop to cancel.") { cancel ->
+            val apk = updater.download(release, File(cacheDir, "updates"), cancel, progress("Downloading update"))
+            Updater.install(context, apk)
+            "Download verified against its published checksum. Confirm the update when Android asks."
+        }
+    }
+
+    private fun showUsage() {
+        val account = currentAccount() ?: return say("Add an account first: open Menu, then Accounts.")
+        task("Checking usage for ${account.name}") { cancel ->
+            val report = UsageReport.fetch(account, cancel)
+            ui { AlertDialog.Builder(this).setTitle("Usage report").setMessage(report).setPositiveButton("Close", null).show() }
+            "Usage report ready"
+        }
+    }
+
+    /** Summarizes all but the newest messages into a new conversation. The original is not changed. */
+    private fun compact() {
+        val source = conversation() ?: return say("Open a conversation first.")
+        val complete = store.rows(source.id).filter { it.state == "complete" }
+        if (complete.size <= COMPACT_KEEP) return say("This conversation is too short to compact.")
+        val account = currentAccount() ?: return say("Add an account first: open Menu, then Accounts.")
+        if (account.provider == "hermes") return say("Hermes keeps this conversation on its server. Shorten it there with a Hermes command.")
+        val profile = currentProfile().copy(systemPrompt = "Summarize this conversation for continuation. Keep facts, names, decisions and open tasks; drop wording.",
+            serverTools = emptyList(), streaming = false)
+        val older = complete.dropLast(COMPACT_KEEP).joinToString("\n\n") { "${it.message.role}: ${it.message.content}" }
+        val keep = complete.takeLast(COMPACT_KEEP)
+        task("Compacting this conversation. The original stays unchanged.") { cancel ->
+            val summary = controller.backend(account).generate(ChatRequest(account.copy(customBody = "{}"), profile, listOf(ChatMessage("user", older))), cancel) {}.trim()
+            require(summary.isNotEmpty()) { "The summary came back empty. The original is unchanged." }
+            val id = store.newConversation("${source.title} (compacted)", source.accountId, source.profileId)
+            store.addMessage(id, ChatMessage("system", "Summary of the earlier conversation:\n\n$summary"))
+            keep.forEach { store.addMessage(id, it.message) }
+            ui { openConversation(id) }
+            "Compacted conversation ready. The original is unchanged."
+        }
+    }
+
+    /** A separate question about the conversation up to [row], to any account. No tools, nothing saved. */
+    private fun askAside(row: MessageRow) {
+        reloadAccounts()
+        val choices = accounts.filter { it.provider !in setOf("hermes", "samsung") && it.model.isNotBlank() }
+        if (choices.isEmpty()) return say("Add an account and choose its model first.")
+        fun label(a: Account) = "${a.name}, ${modelName(a)}"
+        val account = spinner(choices.map(::label), currentAccount()?.let(::label).orEmpty())
+        val question = input("", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES).apply { minLines = 3 }
+        val profile = currentProfile().copy(serverTools = emptyList())
+        val history = rows.filter { it.id <= row.id && it.state == "complete" }.map { it.message.copy(attachments = emptyList()) }
+        form("Ask aside", listOf(TextView(this).apply { text = "Asks about this conversation up to the chosen message. The answer uses no tools and is not saved; this conversation stays as it is." },
+            labeled("Account and model", account), labeled("Question", question))) {
+            val text = question.text.toString().trim()
+            if (text.isEmpty()) return@form "Enter a question."
+            if (controller.busy) return@form "Another task is running. Choose Stop or wait for it to finish."
+            val chosen = choices[account.selectedItemPosition].copy(customBody = "{}")
+            task("Asking aside. Choose Stop to cancel.") { cancel ->
+                val answer = controller.backend(chosen).generate(ChatRequest(chosen, profile, history + ChatMessage("user", text)), cancel) {}
+                ui {
+                    val body = TextView(this).apply { this.text = answer; setTextIsSelectable(true); textSize = 18f; setPadding(dp(16), dp(8), dp(16), dp(8)) }
+                    AlertDialog.Builder(this).setTitle("Aside answer").setView(ScrollView(this).apply { addView(body) })
+                        .setPositiveButton("Close", null).setNeutralButton("Copy") { _, _ -> copy(answer, "Aside answer") }.show()
+                }
+                "Aside answer ready"
+            }
+            null
+        }
+    }
+
+    private fun openFromIntent(intent: Intent?) {
+        val id = intent?.getStringExtra(ChatController.EXTRA_CONVERSATION) ?: return
+        intent.removeExtra(ChatController.EXTRA_CONVERSATION)
+        if (store.conversation(id) != null && id != conversationId) openConversation(id)
+    }
+
     // Documents
 
     @Suppress("DEPRECATION")
@@ -885,6 +1021,7 @@ class MainActivity : Activity() {
         private const val REQUEST_ATTACH = 1
         private const val REQUEST_MODEL = 2
         private const val REQUEST_EXPORT = 3
+        private const val COMPACT_KEEP = 6
         /** Survives rotation; attachments wait here until sent. */
         private val pending = mutableListOf<Attachment>()
         private val ACTION_IDS = listOf(R.id.item_action_0, R.id.item_action_1, R.id.item_action_2, R.id.item_action_3, R.id.item_action_4,
@@ -899,11 +1036,17 @@ class MainActivity : Activity() {
 
             Reading answers: the Messages list shows a short preview of each message. Activate a message to read all of it, select text, copy, share, or open its links and code blocks.
 
-            Message and conversation actions: with TalkBack or Backtalk, swipe up or down on a message or conversation to choose an action, then double tap. Messages offer read all, copy, edit, edit and resend, resend, regenerate, share, links, and delete. Conversations offer open, rename, export, and delete. Long press shows the same actions as a menu.
+            Message and conversation actions: with TalkBack or Backtalk, swipe up or down on a message or conversation to choose an action, then double tap. Your messages offer read all, copy, edit, edit and resend, resend, save as prompt, new chat from here, ask aside, share, links, code blocks, and delete. Responses offer regenerate and edit in place of resend. Conversations offer open, rename, export, and delete. Long press shows the same actions as a menu.
 
-            Message and conversation actions: with TalkBack or Backtalk, swipe up or down on a message or conversation to choose an action, then double tap. Your messages offer read all, copy, edit, edit and resend, resend, save as prompt, new chat from here, share, links, code blocks, and delete. Responses offer regenerate and edit in place of resend. Conversations offer open, rename, export, and delete. Long press shows the same actions as a menu.
+            Ask aside: a message action that asks a separate question about the conversation up to that message. Choose the account and model. It uses no tools, and neither the question nor the answer is saved.
 
-            Stop ends the current task. While a task runs, a notification also offers Stop.
+            Compact conversation: in the Menu. Summarizes all but the newest six messages into a new conversation, so a long chat fits the model again. The original stays unchanged.
+
+            Stop ends the current task. While a task runs, a notification also offers Stop. Failed connections and busy services are retried at most twice, never after the answer has started.
+
+            Preferences: in the Menu. Read back each message when it is sent, sounds for sent, answered and failed, a notification when a task finishes while BlindPilot is in the background, and checking for updates at startup.
+
+            Updates: Menu, Check for updates, downloads the new version, checks it against the published SHA-256, and hands it to Android to install. Your accounts and conversations are kept. Usage report, in the Menu, shows an OpenRouter account's usage and balance.
 
             On-device models: open Menu, then On-device models, to import a GGUF file or download one with its SHA-256 checksum. These models work offline.
 

@@ -5,6 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.media.AudioManager
+import android.media.ToneGenerator
 import org.blindpilot.android.actions.ActionLoop
 import org.blindpilot.android.actions.DeviceAccessibilityService
 import org.blindpilot.android.actions.TaskService
@@ -34,6 +40,23 @@ class ChatController private constructor(private val context:Context) {
     @Volatile var revision = 0; private set
     @Volatile var activeConversation = ""; private set
     @Volatile var pending:PendingQuestion? = null; private set
+    /** True while the main screen is showing; finished tasks notify only when it is not. */
+    @Volatile var foreground = false
+    private val tones by lazy { runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION,70) }.getOrNull() }
+    /** Optional earcons for sent, answered and failed. Off unless chosen in Preferences. */
+    fun sound(tone:Int) { if(preferences.getBoolean(PREF_SOUNDS,false)) tones?.startTone(tone,150) }
+    private fun finished(conversationId:String,ok:Boolean,text:String) {
+        sound(if(ok) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK)
+        if(foreground || !preferences.getBoolean(PREF_NOTIFY,true)) return
+        val manager=context.getSystemService(NotificationManager::class.java)
+        if(!manager.areNotificationsEnabled()) return
+        manager.createNotificationChannel(NotificationChannel(RESULTS,"Finished tasks",NotificationManager.IMPORTANCE_DEFAULT))
+        val open=PendingIntent.getActivity(context,conversationId.hashCode(),Intent(context,MainActivity::class.java).putExtra(EXTRA_CONVERSATION,conversationId)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val title=store.conversation(conversationId)?.title ?: "BlindPilot"
+        manager.notify(RESULTS,conversationId.hashCode(),Notification.Builder(context,RESULTS).setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle(title).setContentText(text.take(200)).setContentIntent(open).setAutoCancel(true).build())
+    }
     val auth by lazy { ChatGptAuth(context,onCredentials={ account -> store.saveAccount(account) }) }
     init {
         store.recoverInterrupted()
@@ -77,11 +100,13 @@ class ChatController private constructor(private val context:Context) {
                 } else backend.generate(request,cancel,events)
                 store.updateMessage(responseId,result,"complete")
                 status="Response complete"
+                finished(conversationId,true,status)
             } catch(e:Exception) {
                 val stopped=cancel.cancelled
                 val message=if(stopped) "Stopped. Completed actions are not undone." else "Error: ${safeError(e)}"
                 store.updateMessage(responseId,if(text.isEmpty()) message else "$text\n\n$message",if(stopped) "interrupted" else "error")
                 status=if(stopped) "Stopped" else message
+                if(!stopped) finished(conversationId,false,message)
             } finally {
                 TaskService.stop(context);busy=false;cancellation=null;revision++;changed()
             }
@@ -112,6 +137,12 @@ class ChatController private constructor(private val context:Context) {
     companion object {
         // Holds only the application context.
         @SuppressLint("StaticFieldLeak") @Volatile private var instance:ChatController?=null
+        const val PREF_READ_BACK="read_back"
+        const val PREF_SOUNDS="sounds"
+        const val PREF_NOTIFY="notify_done"
+        const val PREF_CHECK_UPDATES="check_updates"
+        const val EXTRA_CONVERSATION="conversation"
+        private const val RESULTS="results"
         fun get(context:Context):ChatController = instance ?: synchronized(this) { instance ?: ChatController(context.applicationContext).also { instance=it } }
         fun safeError(error:Throwable):String {
             val raw=error.message ?: error.javaClass.simpleName
