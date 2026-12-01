@@ -49,6 +49,13 @@ class StoreTest {
         assertTrue(store.messages(first).isEmpty())
         store.close()
     }
+    @Test fun updatePromptRenamesAndEditsBody() {
+        val store = store()
+        store.savePrompt("Old title", "old body")
+        store.updatePrompt("Old title", "New title", "new body")
+        assertEquals(listOf("New title" to "new body"), store.prompts())
+        store.close()
+    }
     @Test fun regenerateTrimsOnlyLaterMessagesInThatConversation() {
         val store = store()
         val chat = store.newConversation("Chat", "a", "p")

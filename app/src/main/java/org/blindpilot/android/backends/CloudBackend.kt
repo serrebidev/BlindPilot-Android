@@ -32,6 +32,7 @@ object ProviderCatalog {
         Provider("demon_route", "Demon Route", "https://api.demonroute.com/v1"),
         Provider("command_code", "Command Code", "https://api.commandcode.ai/provider/v1", "auto"),
         Provider("opencode_go", "OpenCode Go", "https://opencode.ai/zen/go/v1", "auto"),
+        Provider("ollama", "Ollama (local)", "http://127.0.0.1:11434/v1"),
         Provider("openai_compatible", "OpenAI-compatible", ""),
     )
     val serverTools = linkedMapOf(
@@ -330,7 +331,7 @@ class CloudBackend(
 
     private fun endpoint(account: Account, path: String): HttpUrl {
         val provider = requireNotNull(ProviderCatalog.find(account.provider)) { "Unknown cloud provider: ${account.provider}" }
-        val base = if (account.provider == "openai_compatible") account.baseUrl else provider.baseUrl
+        val base = if (account.provider == "openai_compatible" || account.provider == "ollama") account.baseUrl.ifBlank { provider.baseUrl } else provider.baseUrl
         require(base.isNotBlank()) { "Enter a base URL for the compatible service." }
         val url = (base.trimEnd('/') + "/" + path).toHttpUrl()
         require(url.username.isEmpty() && url.password.isEmpty()) { "Put credentials in the API key or headers fields, not the URL." }
@@ -349,7 +350,7 @@ class CloudBackend(
             builder.header("Authorization", "Bearer $token")
         } else if (account.apiKey.isNotBlank()) {
             if (account.provider == "claude") builder.header("x-api-key", account.apiKey) else builder.header("Authorization", "Bearer ${account.apiKey}")
-        } else require(account.provider == "openai_compatible") { "Enter an API key for ${ProviderCatalog.find(account.provider)?.label}." }
+        } else require(account.provider == "openai_compatible" || account.provider == "ollama") { "Enter an API key for ${ProviderCatalog.find(account.provider)?.label}." }
         if (mode == "messages" || account.provider == "claude") builder.header("anthropic-version", "2023-06-01")
         if (account.provider == "openrouter") builder.header("X-OpenRouter-Cache", "false").header("Cache-Control", "no-store, no-cache, max-age=0").header("Pragma", "no-cache")
         return builder
