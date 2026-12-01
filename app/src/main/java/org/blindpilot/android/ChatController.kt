@@ -43,6 +43,9 @@ class ChatController private constructor(private val context:Context) {
     /** True while the main screen is showing; finished tasks notify only when it is not. */
     @Volatile var foreground = false
     private val tones by lazy { runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION,70) }.getOrNull() }
+    val diagnostics = Diagnostics(context.filesDir)
+    private val workingTones by lazy { runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION,40) }.getOrNull() }
+    private val working = WorkingSound(main,{ runCatching { workingTones?.startTone(ToneGenerator.TONE_PROP_BEEP,60) } },{ preferences.getString(PREF_WORKING_SOUND,"0")?.toLongOrNull() ?: 0L })
     /** Optional earcons for sent, answered and failed. Off unless chosen in Preferences. */
     fun sound(tone:Int) { if(preferences.getBoolean(PREF_SOUNDS,false)) tones?.startTone(tone,150) }
     private fun finished(conversationId:String,ok:Boolean,text:String) {
@@ -61,6 +64,10 @@ class ChatController private constructor(private val context:Context) {
     init {
         store.recoverInterrupted()
         if(store.profiles().isEmpty()) store.saveProfile(Profile())
+        diagnostics.record("Started BlindPilot "+(runCatching { context.packageManager.getPackageInfo(context.packageName,0).versionName }.getOrNull() ?: "unknown"))
+        listen { working.update(busy) }
+        var lastLoggedStatus=status
+        listen { val current=status; if(current!=lastLoggedStatus) { lastLoggedStatus=current; diagnostics.record(current) } }
     }
     fun listen(listener:()->Unit) { listeners.add(listener) }
     fun unlisten(listener:()->Unit) { listeners.remove(listener) }
@@ -141,6 +148,7 @@ class ChatController private constructor(private val context:Context) {
         const val PREF_SOUNDS="sounds"
         const val PREF_NOTIFY="notify_done"
         const val PREF_CHECK_UPDATES="check_updates"
+        const val PREF_WORKING_SOUND="working_sound"
         const val EXTRA_CONVERSATION="conversation"
         private const val RESULTS="results"
         fun get(context:Context):ChatController = instance ?: synchronized(this) { instance ?: ChatController(context.applicationContext).also { instance=it } }

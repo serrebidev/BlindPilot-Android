@@ -15,6 +15,8 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - On-device models: llama.cpp runs GGUF models offline. Browse Hugging Face's GGUF index by most downloaded, most liked, trending, or recently updated. Or import a file or download from an address. Every download is checked against the publisher's SHA-256.
 - Device assistance: an opt-in accessibility service lets a model read the screen and propose one action at a time. You approve every action, and Stop is always available in the app and in the notification. Your screen reader stays on.
 - Profiles with system prompt, generation settings, and a default account and model. Conversation history with search, rename, export, and delete. Saved prompts.
+- Working sound: an optional soft tone every 2 or 5 seconds while a request runs (Preferences; off by default, never spoken announcements).
+- Diagnostics: a redacted in-app log of app starts and status changes (Menu, Diagnostics) with copy and clear; capped at 256 KB, and message text is never logged.
 - Export in Markdown, Web page (HTML), or Plain text, and Copy conversation as plain text. Attachment names are listed in exports; attachment files are not included.
 - Browse code blocks and Browse links across the whole open conversation, with copy, read, open, and copy-as-Markdown actions.
 - Retry from here on a message or a response: a new conversation keeps the earlier history and puts that message and its attachments back in the composer without sending.

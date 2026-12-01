@@ -567,7 +567,7 @@ class MainActivity : Activity() {
             "Repeat last announcement" to ::repeatAnnouncement,
             "Delete conversation" to { conversation()?.let { c -> confirm("Delete ${c.title}? This cannot be undone.") { store.deleteConversation(c.id); newChat() } } ?: say("Open a conversation first.") },
             "Compact conversation" to ::compact, "Usage report" to ::showUsage,
-            "Device assistance" to ::showDeviceAssistance, "Preferences" to ::showPreferences,
+            "Device assistance" to ::showDeviceAssistance, "Preferences" to ::showPreferences, "Diagnostics" to ::showDiagnostics,
             "Check for updates" to { checkForUpdates(quiet = false) }, "Help" to ::showHelp,
             "Report an issue on GitHub" to ::showReportIssue, "About" to ::showAbout,
         )
@@ -998,11 +998,31 @@ class MainActivity : Activity() {
             ChatController.PREF_CHECK_UPDATES to "Check for updates at startup",
         )
         val boxes = options.map { (key, label) -> CheckBox(this).apply { text = label; isChecked = pref(key) } }
-        form("Preferences", boxes) {
-            prefs.edit().apply { options.forEachIndexed { i, (key, _) -> putBoolean(key, boxes[i].isChecked) } }.apply()
+        val workingValues = listOf("0", "2000", "5000")
+        val workingSound = spinner(listOf("Off", "Every 2 seconds", "Every 5 seconds"),
+            listOf("Off", "Every 2 seconds", "Every 5 seconds")[workingValues.indexOf(prefs.getString(ChatController.PREF_WORKING_SOUND, "0")).coerceAtLeast(0)])
+        form("Preferences", boxes + labeled("Working sound", workingSound)) {
+            prefs.edit().apply {
+                options.forEachIndexed { i, (key, _) -> putBoolean(key, boxes[i].isChecked) }
+                putString(ChatController.PREF_WORKING_SOUND, workingValues[workingSound.selectedItemPosition])
+            }.apply()
             say("Preferences saved")
             null
         }
+    }
+
+    private fun showDiagnostics() {
+        val log = controller.diagnostics.read()
+        val body = TextView(this).apply {
+            text = log.ifBlank { "No log entries yet." }; setTextIsSelectable(true); textSize = 16f; setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(body) }
+        AlertDialog.Builder(this).setTitle("Diagnostics").setView(scroll)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Copy") { _, _ -> copy(log.ifBlank { "No log entries yet." }, "Diagnostics log") }
+            .setNegativeButton("Clear") { _, _ -> confirm("Clear the diagnostics log?") { controller.diagnostics.clear(); say("Diagnostics log cleared") } }
+            .show()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private val updater by lazy { Updater() }
@@ -1192,6 +1212,10 @@ class MainActivity : Activity() {
             Ask aside: a message action that asks a separate question about the conversation up to that message. Choose the account and model. It uses no tools, and neither the question nor the answer is saved.
 
             Compact conversation: in the Menu. Summarizes all but the newest six messages into a new conversation, so a long chat fits the model again. The original stays unchanged.
+
+            Working sound: in Preferences, Working sound can play a short soft tone every 2 seconds or every 5 seconds while a request runs, so you know BlindPilot is still working. It is off by default and never speaks or changes the announcements.
+
+            Diagnostics: Menu, Diagnostics shows the app log: when BlindPilot started and each status change, with secrets removed and your message text never included. Copy puts the log on the clipboard; Clear empties it after you confirm. The log keeps at most 256 KB, newest entries kept.
 
             Stop ends the current task. While a task runs, a notification also offers Stop. Failed connections and busy services are retried at most twice, never after the answer has started.
 
