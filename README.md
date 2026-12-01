@@ -14,11 +14,15 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - Remote Hermes over its WebSocket gateway: sessions, history, slash commands, questions, and approvals.
 - On-device models: llama.cpp runs GGUF models offline. Browse Hugging Face's GGUF index by most downloaded, most liked, trending, or recently updated. Or import a file or download from an address. Every download is checked against the publisher's SHA-256.
 - Device assistance: an opt-in accessibility service lets a model read the screen and propose one action at a time. You approve every action, and Stop is always available in the app and in the notification. Your screen reader stays on.
+- Open chats, like desktop Chat tabs: each chat works on its own answer while you read or write in another, and one that finishes off screen is announced by name. Device control, on-device models, and Hermes run one at a time.
+- Thinking: when a model shares its thinking, a Thinking row before the answer gives its word count and opens to read or copy. Announced once, never streamed aloud, never saved.
 - Profiles with system prompt, generation settings, and a default account and model. Conversation history with search, rename, export, and delete. Saved prompts.
+- Working sound: an optional soft tone every 2 or 5 seconds while a request runs (Preferences; off by default, never spoken announcements).
+- Diagnostics: a redacted in-app log of app starts and status changes (Menu, Diagnostics) with copy and clear; capped at 256 KB. Messages are not logged; conversation titles can appear.
 - Export in Markdown, Web page (HTML), or Plain text, and Copy conversation as plain text. Attachment names are listed in exports; attachment files are not included.
 - Browse code blocks and Browse links across the whole open conversation, with copy, read, open, and copy-as-Markdown actions.
 - Retry from here on a message or a response: a new conversation keeps the earlier history and puts that message and its attachments back in the composer without sending.
-- Saved prompts can be edited, and Save as prompt and send (next to Send) saves the current message as a prompt and sends it.
+- Saved prompts keep your order (Move up, Move down) and can be edited, and Save as prompt and send (next to Send) saves the current message as a prompt and sends it.
 - Find in all conversations: Search messages in the Conversations list searches message text, not just titles.
 - Jump to latest response and Repeat last announcement in the menu.
 - Model lists sort A to Z, Z to A, newest first, or oldest first.
@@ -30,7 +34,7 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - Usage report: an OpenRouter account's usage, limit and balance.
 - Screen reader actions: swipe up or down on a message or conversation in TalkBack or Backtalk to choose an action. Messages offer read all, copy, edit, edit and resend, resend, regenerate, retry from here, save as prompt, new chat from here, ask aside, share, links, code blocks, and delete. Conversations offer open, rename, export, copy, and delete. Long press shows the same actions as a menu.
 
-Keyboard: Control+Enter sends, Control+N starts a new chat, Control+L lists conversations, Control+M opens the menu, Control+R jumps to the latest response, Control+Shift+R repeats the last announcement, and Escape stops a running task.
+Keyboard: Control+Enter sends, Control+N or Control+T starts a new chat, Control+Tab and Control+Shift+Tab switch open chats, Control+W closes the current chat, Control+L lists conversations, Control+M opens the menu, Control+R jumps to the latest response, Control+Shift+R repeats the last announcement, and Escape stops this chat's task.
 
 ## Status
 

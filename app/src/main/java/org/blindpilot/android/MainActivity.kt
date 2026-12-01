@@ -651,7 +651,7 @@ class MainActivity : Activity() {
             "Repeat last announcement" to ::repeatAnnouncement,
             "Delete conversation" to { conversation()?.let { c -> confirm("Delete ${c.title}? This cannot be undone.") { store.deleteConversation(c.id); newChat() } } ?: say("Open a conversation first.") },
             "Compact conversation" to ::compact, "Usage report" to ::showUsage,
-            "Device assistance" to ::showDeviceAssistance, "Preferences" to ::showPreferences,
+            "Device assistance" to ::showDeviceAssistance, "Preferences" to ::showPreferences, "Diagnostics" to ::showDiagnostics,
             "Check for updates" to { checkForUpdates(quiet = false) }, "Help" to ::showHelp,
             "Report an issue on GitHub" to ::showReportIssue, "About" to ::showAbout,
         )
@@ -1087,11 +1087,31 @@ class MainActivity : Activity() {
             ChatController.PREF_CHECK_UPDATES to "Check for updates at startup",
         )
         val boxes = options.map { (key, label) -> CheckBox(this).apply { text = label; isChecked = pref(key) } }
-        form("Preferences", boxes) {
-            prefs.edit().apply { options.forEachIndexed { i, (key, _) -> putBoolean(key, boxes[i].isChecked) } }.apply()
+        val workingValues = listOf("0", "2000", "5000")
+        val workingSound = spinner(listOf("Off", "Every 2 seconds", "Every 5 seconds"),
+            listOf("Off", "Every 2 seconds", "Every 5 seconds")[workingValues.indexOf(prefs.getString(ChatController.PREF_WORKING_SOUND, "0")).coerceAtLeast(0)])
+        form("Preferences", boxes + labeled("Working sound", workingSound)) {
+            prefs.edit().apply {
+                options.forEachIndexed { i, (key, _) -> putBoolean(key, boxes[i].isChecked) }
+                putString(ChatController.PREF_WORKING_SOUND, workingValues[workingSound.selectedItemPosition])
+            }.apply()
             say("Preferences saved")
             null
         }
+    }
+
+    private fun showDiagnostics() {
+        val log = controller.diagnostics.read()
+        val body = TextView(this).apply {
+            text = log.ifBlank { "No log entries yet." }; setTextIsSelectable(true); textSize = 16f; setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(body) }
+        AlertDialog.Builder(this).setTitle("Diagnostics").setView(scroll)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Copy") { _, _ -> copy(log.ifBlank { "No log entries yet." }, "Diagnostics log") }
+            .setNegativeButton("Clear") { _, _ -> confirm("Clear the diagnostics log?") { controller.diagnostics.clear(); say("Diagnostics log cleared") } }
+            .show()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private val updater by lazy { Updater() }
@@ -1287,6 +1307,10 @@ class MainActivity : Activity() {
             Open chats: like tabs. Every conversation you open or start stays in Open chats until you close it. Each chat can work on its own answer while you read or write in another; when one finishes off screen, the status names it. Control+Tab and Control+Shift+Tab move to the next and previous open chat, Control+W closes the current one without deleting it, and the Open chats button lists them with Switch to and Close. Device control, on-device models, and Hermes run one at a time.
 
             Thinking: when a model shares its thinking, a Thinking row appears before the answer, says how many words it has, and opens to read or copy. It is said once when it starts, never read aloud as it streams, and it is not saved.
+
+            Working sound: in Preferences, Working sound can play a short soft tone every 2 seconds or every 5 seconds while a request runs, so you know BlindPilot is still working. It is off by default and never speaks or changes the announcements.
+
+            Diagnostics: Menu, Diagnostics shows the app log: when BlindPilot started and each status change, with secrets removed. Messages are not logged, but conversation titles, which start as the first line of your first message, can appear. Copy puts the log on the clipboard; Clear empties it after you confirm. The log keeps at most 256 KB, newest entries kept.
 
             Stop ends this chat's task. While tasks run, a notification offers Stop for all of them. Failed connections and busy services are retried at most twice, never after the answer has started.
 
