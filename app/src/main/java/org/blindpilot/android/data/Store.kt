@@ -51,7 +51,7 @@ class KeystoreSecrets(context: Context) : Secrets {
 data class MessageRow(val id:Long,val message:ChatMessage,val state:String)
 data class Conversation(val id:String,val title:String,val accountId:String,val profileId:String,val updated:Long,val draft:String)
 
-class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(context)) : SQLiteOpenHelper(context,"blindpilot.db",null,2) {
+class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(context)) : SQLiteOpenHelper(context,"blindpilot.db",null,3) {
     private val files = context.filesDir
     override fun onCreate(db:SQLiteDatabase) {
         db.execSQL("CREATE TABLE accounts(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
@@ -60,6 +60,7 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
         db.execSQL("CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,attachments TEXT NOT NULL,state TEXT NOT NULL)")
         db.execSQL("CREATE INDEX messages_conversation ON messages(conversation_id,id)")
         db.execSQL("CREATE TABLE prompts(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0)")
+        createConversationGroups(db)
     }
     // Runs inside SQLiteOpenHelper's transaction, so a failed step leaves version 1 intact.
     override fun onUpgrade(db:SQLiteDatabase,oldVersion:Int,newVersion:Int) {
@@ -68,6 +69,11 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
             db.execSQL("ALTER TABLE prompts ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
             db.execSQL("UPDATE prompts SET position=(SELECT COUNT(*) FROM prompts p WHERE p.title<prompts.title OR (p.title=prompts.title AND p.rowid<prompts.rowid))")
         }
+        if (oldVersion < 3) createConversationGroups(db)
+    }
+    private fun createConversationGroups(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE conversation_groups(conversation_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(conversation_id, name))")
+        db.execSQL("CREATE INDEX conversation_groups_name ON conversation_groups(name)")
     }
     fun recoverInterrupted() { writableDatabase.execSQL("UPDATE messages SET state='interrupted' WHERE state='streaming'") }
     fun saveAccount(account:Account) {
@@ -99,6 +105,28 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
     }
     fun conversations(query:String=""):List<Conversation> = readableDatabase.rawQuery("SELECT id,title,account_id,profile_id,updated,draft FROM conversations WHERE title LIKE ? ESCAPE '\\' OR id IN (SELECT conversation_id FROM messages WHERE content LIKE ? ESCAPE '\\') ORDER BY updated DESC",arrayOf("%${escapeLike(query)}%","%${escapeLike(query)}%")).use { c -> buildList { while(c.moveToNext()) add(Conversation(c.getString(0),c.getString(1),c.getString(2),c.getString(3),c.getLong(4),c.getString(5))) } }
     fun conversation(id:String):Conversation? = conversations().firstOrNull { it.id==id }
+    fun groupsByConversation(): Map<String, List<String>> = readableDatabase.rawQuery(
+        "SELECT conversation_id,name FROM conversation_groups ORDER BY name COLLATE NOCASE", null
+    ).use { cursor ->
+        val groups = mutableMapOf<String, MutableList<String>>()
+        while (cursor.moveToNext()) {
+            groups.getOrPut(cursor.getString(0)) { mutableListOf() }.add(cursor.getString(1))
+        }
+        groups
+    }
+    fun addConversationGroup(id: String, name: String) {
+        val label = name.trim()
+        require(label.isNotEmpty())
+        writableDatabase.execSQL(
+            "INSERT OR IGNORE INTO conversation_groups(conversation_id, name) " +
+                "SELECT id, COALESCE((SELECT name FROM conversation_groups WHERE name=? LIMIT 1), ?) " +
+                "FROM conversations WHERE id=?",
+            arrayOf(label, label, id)
+        )
+    }
+    fun removeConversationGroup(id: String, name: String) {
+        writableDatabase.delete("conversation_groups", "conversation_id=? AND name=?", arrayOf(id, name))
+    }
     fun setDraft(id:String,draft:String) { writableDatabase.update("conversations",ContentValues().apply { put("draft",draft) },"id=?",arrayOf(id)) }
     fun rename(id:String,title:String) { writableDatabase.update("conversations",ContentValues().apply { put("title",title);put("updated",System.currentTimeMillis()) },"id=?",arrayOf(id)) }
     fun setConversationAccount(id:String,accountId:String,profileId:String) { writableDatabase.update("conversations",ContentValues().apply { put("account_id",accountId);put("profile_id",profileId) },"id=?",arrayOf(id)) }
@@ -116,7 +144,14 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
     fun deleteMessagesAfter(conversationId:String,id:Long) { writableDatabase.delete("messages","conversation_id=? AND id>?",arrayOf(conversationId,id.toString())) }
     fun deleteConversation(id:String) {
         val db=writableDatabase; db.beginTransaction()
-        try { db.delete("messages","conversation_id=?",arrayOf(id)); db.delete("conversations","id=?",arrayOf(id)); db.setTransactionSuccessful() } finally { db.endTransaction() }
+        try {
+            db.delete("conversation_groups", "conversation_id=?", arrayOf(id))
+            db.delete("messages", "conversation_id=?", arrayOf(id))
+            db.delete("conversations", "id=?", arrayOf(id))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
     fun savePrompt(title:String,body:String) {
         val next=readableDatabase.rawQuery("SELECT COALESCE(MAX(position)+1,0) FROM prompts",null).use { it.moveToFirst(); it.getInt(0) }

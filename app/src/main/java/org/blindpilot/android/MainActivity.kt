@@ -492,7 +492,7 @@ class MainActivity : Activity() {
 
     /** A filterable list for long collections such as models and conversations. */
     private fun searchList(title: String, items: List<String>, extra: Pair<String, () -> Unit>? = null, neutral: Pair<String, () -> Unit>? = null,
-                           actions: ((Int) -> List<Pair<String, () -> Unit>>)? = null, onPick: (Int) -> Unit) {
+                           actions: ((Int) -> List<Pair<String, () -> Unit>>)? = null, filterChoice: Pair<String, () -> Unit>? = null, onPick: (Int) -> Unit) {
         val shown = items.indices.toMutableList()
         var dialog: AlertDialog? = null
         // Item actions close the list first; most open their own dialog or change the list.
@@ -501,6 +501,7 @@ class MainActivity : Activity() {
         val filter = input("")
         val list = ListView(this).apply { adapter = listAdapter; contentDescription = title }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), 0) }
+        filterChoice?.let { (label, choose) -> box.addView(button(label) { dialog?.dismiss(); choose() }) }
         box.addView(labeled("Filter", filter))
         box.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(360)))
         val builder = AlertDialog.Builder(this).setTitle("$title (${items.size})").setView(box).setNegativeButton("Close", null)
@@ -546,16 +547,63 @@ class MainActivity : Activity() {
     private fun showConversations() {
         val all = store.conversations()
         if (all.isEmpty()) return say("No saved conversations yet.")
+        val memberships = store.groupsByConversation()
+        val groups = memberships.values.flatten().distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
+        val groupFilter = prefs.getString("conversation_group_filter", null)?.takeIf { it.isEmpty() || it in groups }
+        val visible = when (groupFilter) {
+            null -> all
+            "" -> all.filter { it.id !in memberships }
+            else -> all.filter { groupFilter in memberships[it.id].orEmpty() }
+        }
+        val groupLabel = when (groupFilter) {
+            null -> "All conversations"
+            "" -> "Ungrouped conversations"
+            else -> "Group: $groupFilter"
+        }
         fun actions(chosen: Conversation) = listOf<Pair<String, () -> Unit>>(
             "Open" to { openConversation(chosen.id) },
             "Rename" to { textPrompt("Conversation title", chosen.title) { store.rename(chosen.id, it) } },
+            "Groups" to { editConversationGroups(chosen) },
             "Export" to { export(chosen.id) },
             "Copy" to { copyConversation(chosen.id) },
             "Delete" to { confirm("Delete ${chosen.title}? This cannot be undone.") { store.deleteConversation(chosen.id); refresh(); say("Conversation deleted") } },
         )
-        searchList("Conversations", all.map { it.title + if (controller.running(it.id)) ", working" else "" }, "New chat" to ::newChat,
+        val labels = visible.map { chat ->
+            val memberOf = memberships[chat.id].orEmpty()
+            chat.title + (if (controller.running(chat.id)) ", working" else "") +
+                (if (memberOf.isEmpty()) "" else ", groups: ${memberOf.joinToString()}")
+        }
+        searchList("Conversations", labels, "New chat" to ::newChat,
             "Search messages" to { textPrompt("Search messages", "") { query -> searchMessages(query) } },
-            actions = { actions(all[it]) }) { openConversation(all[it].id) }
+            actions = { actions(visible[it]) },
+            filterChoice = "Show: $groupLabel" to {
+                val choices = listOf(null, "") + groups
+                pick("Show conversations", listOf("All conversations", "Ungrouped conversations") + groups.map { "Group: $it" }) {
+                    prefs.edit().putString("conversation_group_filter", choices[it]).apply()
+                    showConversations()
+                }
+            }) { openConversation(visible[it].id) }
+    }
+
+    private fun editConversationGroups(chat: Conversation) {
+        val memberships = store.groupsByConversation()
+        val current = memberships[chat.id].orEmpty()
+        val groups = memberships.values.flatten().distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
+        val actions = listOf<Pair<String, () -> Unit>>("New group" to {
+            textPrompt("Group name", "") { name ->
+                store.addConversationGroup(chat.id, name)
+                showConversations()
+            }
+        }) + groups.map { name ->
+            if (name in current) "Remove from $name" to {
+                store.removeConversationGroup(chat.id, name)
+                showConversations()
+            } else "Add to $name" to {
+                store.addConversationGroup(chat.id, name)
+                showConversations()
+            }
+        }
+        pick("Groups for ${chat.title}", actions.map { it.first }) { actions[it].second() }
     }
 
     /** Finds conversations whose message text matches [query], not just their titles. */
@@ -1294,7 +1342,7 @@ class MainActivity : Activity() {
 
             Saved prompts: Prompts lists your prompts in your order, with Insert, Edit, Move up, Move down, and Delete. Edit changes the title and text. The Save as prompt and send button next to Send asks for a title, saves the current message as a prompt, then sends it.
 
-            Finding conversations: the Conversations list Filter matches titles. Its Search messages button searches message text across all conversations and opens the one you choose.
+            Finding conversations: in Conversations, Filter matches the displayed rows. The Groups action adds a conversation to one or more groups. Show switches between all conversations, ungrouped conversations, and a group. Search messages searches all conversations.
 
             Jump and repeat: Menu, Jump to latest response moves to the newest response and reads its preview. Menu, Repeat last announcement speaks the current status again.
 

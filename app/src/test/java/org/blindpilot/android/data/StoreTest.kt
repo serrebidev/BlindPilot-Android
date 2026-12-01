@@ -59,6 +59,21 @@ class StoreTest {
         assertFalse(store.movePrompt("a", 1))
         store.close()
     }
+    @Test fun conversationGroupsKeepMultipleMembershipsAndRemoveEmptyGroups() {
+        val store = store()
+        val first = store.newConversation("First", "a", "p")
+        val second = store.newConversation("Second", "a", "p")
+        store.addConversationGroup(first, "Work")
+        store.addConversationGroup(first, "Drafts")
+        store.addConversationGroup(second, "work")
+        store.addConversationGroup(second, "Work")
+        assertEquals(listOf("Drafts", "Work"), store.groupsByConversation()[first])
+        assertEquals(listOf("Work"), store.groupsByConversation()[second])
+        store.removeConversationGroup(first, "Drafts")
+        store.deleteConversation(second)
+        assertEquals(mapOf(first to listOf("Work")), store.groupsByConversation())
+        store.close()
+    }
     @Test fun versionOneDatabaseUpgradesWithPromptsAlphabetical() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         context.deleteDatabase("blindpilot.db")
@@ -75,6 +90,9 @@ class StoreTest {
         val store = Store(context, MemorySecrets())
         assertEquals(listOf("alpha" to "a", "mid" to "m", "zeta" to "z"), store.prompts())
         assertEquals("draft", store.conversation("c")!!.draft)
+        assertTrue(store.groupsByConversation().isEmpty())
+        store.addConversationGroup("c", "Kept group")
+        assertEquals(mapOf("c" to listOf("Kept group")), store.groupsByConversation())
         store.savePrompt("new", "n")
         assertEquals("new", store.prompts().last().first)
         store.close()

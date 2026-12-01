@@ -17,6 +17,7 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - Open chats, like desktop Chat tabs: each chat works on its own answer while you read or write in another, and one that finishes off screen is announced by name. Device control, on-device models, and Hermes run one at a time.
 - Thinking: when a model shares its thinking, a Thinking row before the answer gives its word count and opens to read or copy. Announced once, never streamed aloud, never saved.
 - Profiles with system prompt, generation settings, and a default account and model. Conversation history with search, rename, export, and delete. Saved prompts.
+- Conversation groups: use the Groups action to add a conversation to several groups. The Show button filters to one group, ungrouped conversations, or all conversations.
 - Working sound: an optional soft tone every 2 or 5 seconds while a request runs (Preferences; off by default, never spoken announcements).
 - Diagnostics: a redacted in-app log of app starts and status changes (Menu, Diagnostics) with copy and clear; capped at 256 KB. Messages are not logged; conversation titles can appear.
 - Export in Markdown, Web page (HTML), or Plain text, and Copy conversation as plain text. Attachment names are listed in exports; attachment files are not included.
