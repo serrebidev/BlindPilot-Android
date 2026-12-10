@@ -30,6 +30,7 @@ object ProviderCatalog {
         Provider("kimi", "Kimi", "https://api.moonshot.cn/v1"),
         Provider("deepseek", "DeepSeek", "https://api.deepseek.com/v1"),
         Provider("demon_route", "Demon Route", "https://api.demonroute.com/v1"),
+        Provider("venice", "Venice AI", "https://api.venice.ai/api/v1"),
         Provider("command_code", "Command Code", "https://api.commandcode.ai/provider/v1", "auto"),
         Provider("opencode_go", "OpenCode Go", "https://opencode.ai/zen/go/v1", "auto"),
         Provider("ollama", "Ollama (local)", "http://127.0.0.1:11434/v1"),
