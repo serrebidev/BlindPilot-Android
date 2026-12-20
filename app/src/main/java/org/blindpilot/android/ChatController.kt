@@ -11,6 +11,10 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import org.blindpilot.android.actions.ActionLoop
 import org.blindpilot.android.actions.DeviceAccessibilityService
 import org.blindpilot.android.actions.TaskService
@@ -74,8 +78,18 @@ class ChatController private constructor(private val context:Context) {
     private val working = WorkingSound(main,{ runCatching { workingTones?.startTone(ToneGenerator.TONE_PROP_BEEP,60) } },{ preferences.getString(PREF_WORKING_SOUND,"0")?.toLongOrNull() ?: 0L })
     /** Optional earcons for sent, answered and failed. Off unless chosen in Preferences. */
     fun sound(tone:Int) { if(preferences.getBoolean(PREF_SOUNDS,false)) tones?.startTone(tone,150) }
+    /** Optional short vibration mirroring the sent and finished sound events. Off unless chosen in Preferences; independent of the sounds preference. */
+    fun buzz() {
+        if(!preferences.getBoolean(PREF_HAPTICS,false)) return
+        runCatching {
+            val vibrator=if(Build.VERSION.SDK_INT>=31) context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+                else context.getSystemService(Vibrator::class.java)
+            vibrator?.vibrate(VibrationEffect.createOneShot(60,VibrationEffect.DEFAULT_AMPLITUDE))
+        }
+    }
     private fun finished(conversationId:String,ok:Boolean,text:String) {
         sound(if(ok) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK)
+        buzz()
         if(foreground || !preferences.getBoolean(PREF_NOTIFY,true)) return
         val manager=context.getSystemService(NotificationManager::class.java)
         if(!manager.areNotificationsEnabled()) return
@@ -154,6 +168,7 @@ class ChatController private constructor(private val context:Context) {
             val responseId=store.addMessage(conversationId,ChatMessage("assistant",""),"streaming")
             chatStatus(conversationId,"Working")
             executor.execute { run(conversationId,responseId,request,deviceActions,cancel) }
+            buzz()
         } catch(e:Exception) { tasks.remove(conversationId); changed(); throw e }
     }
     private fun run(conversationId:String,responseId:Long,request:ChatRequest,deviceActions:Boolean,cancel:Cancellation) {
@@ -246,6 +261,8 @@ class ChatController private constructor(private val context:Context) {
         /** Theme preference: one of [AppTheme.LIGHT], [AppTheme.DARK], [AppTheme.SYSTEM]. Defaults to light. */
         const val PREF_THEME="theme"
         const val PREF_TEXT_SIZE="text_size"
+        const val PREF_ENTER_TO_SEND="enter_to_send"
+        const val PREF_HAPTICS="haptics"
         const val EXTRA_CONVERSATION="conversation"
         /** Task key for work outside a chat: downloads, sign-in, compacting, asides. */
         const val OPERATION="\u0000operation"

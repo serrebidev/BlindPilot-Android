@@ -128,6 +128,17 @@ class MainActivity : Activity() {
         composer = EditText(this).apply {
             hint = "Message"; minLines = 2; maxLines = 6
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            // Intercepted here, before the editor inserts a newline: Control+Enter always sends, and a plain
+            // Enter sends too when that preference is on. Shift+Enter always falls through to a newline.
+            setOnKeyListener { _, keyCode, event ->
+                if ((keyCode != KeyEvent.KEYCODE_ENTER && keyCode != KeyEvent.KEYCODE_NUMPAD_ENTER) || event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                when {
+                    event.isCtrlPressed -> { if (keyCode == KeyEvent.KEYCODE_ENTER && event.repeatCount == 0) send(); true }
+                    event.isShiftPressed -> false
+                    prefs.getBoolean(ChatController.PREF_ENTER_TO_SEND, false) -> { if (event.repeatCount == 0) send(); true }
+                    else -> false
+                }
+            }
         }
         root.addView(labeled("Message", composer))
         deviceActions = CheckBox(this).apply { text = "Let the model operate this device" }
@@ -291,6 +302,10 @@ class MainActivity : Activity() {
             KeyEvent.KEYCODE_R -> { if (event.isShiftPressed) repeatAnnouncement() else jumpToLatest(); return true }
         }
         if (keyCode == KeyEvent.KEYCODE_ESCAPE && (controller.running(conversationId) || controller.operationRunning)) { stop(); return true }
+        // Fallback for a plain Enter that reaches the activity with the composer focused (the composer's own
+        // key listener normally handles it first). Shift+Enter keeps inserting a newline.
+        if ((keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) && !event.isShiftPressed &&
+            ::composer.isInitialized && composer.hasFocus() && prefs.getBoolean(ChatController.PREF_ENTER_TO_SEND, false)) { send(); return true }
         return super.onKeyDown(keyCode, event)
     }
 
@@ -364,6 +379,7 @@ class MainActivity : Activity() {
         val text = row.message.content
         val actions = mutableListOf<Pair<String, () -> Unit>>("Read all" to { openMessage(position) }, "Copy" to { copy(text, "Message") })
         if (row.state == "streaming" || row.message.role in setOf("thinking", "tool", "subagent")) return actions
+        actions += "Quote in new message" to { quoteInComposer(text) }
         if (row.message.role == "assistant") {
             actions += "Regenerate" to { regenerate(row) }
             actions += "Retry from here" to { rows.lastOrNull { it.id < row.id && it.message.role == "user" }?.let(::retryFrom) ?: say("There is no message of yours before this response.") }
@@ -384,6 +400,19 @@ class MainActivity : Activity() {
         if (code.isNotEmpty()) actions += "Copy code block" to { pick("Code blocks", code.mapIndexed { i, c -> "Block ${i + 1}: " + c.lineSequence().first().take(80) }) { copy(code[it], "Code block") } }
         actions += "Delete" to { confirm("Delete this message?") { store.deleteMessage(row.id); refresh(); say("Message deleted") } }
         return actions
+    }
+
+    /**
+     * Puts [text] in the composer as a plain editable quote: every line prefixed with "> ", then a blank
+     * line ready for the reply. No quote chip or separate quote state; the composer text is all there is.
+     */
+    private fun quoteInComposer(text: String) {
+        if (text.isBlank()) return say("This message has no text to quote.")
+        val quoted = text.lineSequence().joinToString("\n") { "> $it" }
+        composer.setText(quoted + "\n\n")
+        composer.setSelection(composer.text.length)
+        composer.requestFocus()
+        say("Quote is in the composer. Add your reply after it and choose Send.")
     }
 
     private fun share(text: String) = startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Share message"))
@@ -1186,8 +1215,8 @@ class MainActivity : Activity() {
 
     // Preferences, updates, usage, compact and Ask Aside
 
-    /** Every preference defaults on except sounds. */
-    private fun pref(key: String) = prefs.getBoolean(key, key != ChatController.PREF_SOUNDS)
+    /** Every preference defaults on except sounds, enter-to-send and haptics, which default off. */
+    private fun pref(key: String) = prefs.getBoolean(key, key !in setOf(ChatController.PREF_SOUNDS, ChatController.PREF_ENTER_TO_SEND, ChatController.PREF_HAPTICS))
 
     /** Multiplier from the text size preference. An unset or unknown value is Default, so existing users see no change. */
     private fun textSizeMultiplier(): Float {
@@ -1204,6 +1233,8 @@ class MainActivity : Activity() {
             ChatController.PREF_SOUNDS to "Play sounds when a message is sent, answered, or fails",
             ChatController.PREF_NOTIFY to "Notify when a task finishes while BlindPilot is in the background",
             ChatController.PREF_CHECK_UPDATES to "Check for updates at startup",
+            ChatController.PREF_ENTER_TO_SEND to "Enter sends the message (hardware keyboard); when on, Enter will not insert a new line, use Shift+Enter for a new line",
+            ChatController.PREF_HAPTICS to "Vibrate on send and completion",
         )
         val boxes = options.map { (key, label) -> CheckBox(this).apply { text = label; isChecked = pref(key) } }
         val workingValues = listOf("0", "2000", "5000")
@@ -1483,7 +1514,7 @@ class MainActivity : Activity() {
 
             Stop ends this chat's task. While tasks run, a notification offers Stop for all of them. Failed connections and busy services are retried at most twice, never after the answer has started.
 
-            Preferences: in the Menu. Read back each message when it is sent, sounds for sent, answered and failed, a notification when a task finishes while BlindPilot is in the background, and checking for updates at startup.
+            Preferences: in the Menu. Read back each message when it is sent, sounds for sent, answered and failed, a notification when a task finishes while BlindPilot is in the background, checking for updates at startup, Enter sends the message (hardware keyboard), and Vibrate on send and completion.
 
             Updates: Menu, Check for updates, downloads the new version, checks it against the published SHA-256, and hands it to Android to install. Your accounts and conversations are kept. Usage report, in the Menu, shows an OpenRouter account's usage and balance. Conversation usage, also in the Menu, appears when the provider reported usage for a turn in the current conversation, and shows that conversation's total tokens and cost; nothing is estimated, so a provider that reports no usage shows nothing.
 
@@ -1493,7 +1524,9 @@ class MainActivity : Activity() {
 
             Reporting a problem: open Menu, then Report an issue on GitHub, and type a title and a description. Open GitHub shows GitHub's new issue page with both filled in and your BlindPilot version and device added. Sign in on GitHub and press Create.
 
-            Keyboard: Control+Enter sends. Control+N or Control+T starts a new chat. Control+Tab and Control+Shift+Tab switch open chats. Control+W closes the current chat. Control+L lists conversations. Control+M opens the menu. Control+R jumps to the latest response. Control+Shift+R repeats the last announcement. Escape stops this chat's task.
+            Quote in new message: a message action for your messages and responses. It puts the message in the Message field as plain text with every line starting with "> ", followed by a blank line, and moves focus there so you can add your reply and send.
+
+            Keyboard: Control+Enter sends. In Preferences, Enter sends the message (hardware keyboard) makes a plain Enter in the Message field send too; while it is on, Enter does not insert a new line, and Shift+Enter does. Control+N or Control+T starts a new chat. Control+Tab and Control+Shift+Tab switch open chats. Control+W closes the current chat. Control+L lists conversations. Control+M opens the menu. Control+R jumps to the latest response. Control+Shift+R repeats the last announcement. Escape stops this chat's task.
         """.trimIndent()
     }
 }
