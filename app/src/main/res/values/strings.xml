@@ -1,5 +1,7 @@
 <resources>
     <string name="app_name">BlindPilot</string>
+    <string name="widget_quick_input_label">BlindPilot quick input</string>
+    <string name="widget_quick_input_description">Opens BlindPilot quick input to write and send a message</string>
     <string name="action_service_name">BlindPilot device assistance</string>
     <string name="action_service_description">Allows BlindPilot to read accessible screen content and perform actions you request. Works alongside TalkBack and Backtalk. Enable only when you want device assistance.</string>
 </resources>
