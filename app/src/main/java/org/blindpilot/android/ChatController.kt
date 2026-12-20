@@ -86,6 +86,8 @@ class ChatController private constructor(private val context:Context) {
         manager.notify(RESULTS,conversationId.hashCode(),Notification.Builder(context,RESULTS).setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentTitle(title).setContentText(text.take(200)).setContentIntent(open).setAutoCancel(true).build())
     }
+    /** Posts the same finished-task notification a chat run gets; used by scheduled runs in schedule/ScheduleRunner. */
+    fun notifyFinished(conversationId:String,ok:Boolean,text:String) = finished(conversationId,ok,text)
     val auth by lazy { ChatGptAuth(context,onCredentials={ account -> store.saveAccount(account) }) }
     init {
         store.recoverInterrupted()
