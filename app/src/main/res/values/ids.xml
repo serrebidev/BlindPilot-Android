@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Accessibility custom action ids for list items. -->
 <resources>
+    <!-- Tag key holding a list row's unscaled text size, in sp. -->
+    <item name="text_size_base" type="id" />
     <item name="item_action_0" type="id" />
     <item name="item_action_1" type="id" />
     <item name="item_action_2" type="id" />

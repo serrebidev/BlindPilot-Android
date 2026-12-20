@@ -100,7 +100,7 @@ class MainActivity : Activity() {
     private fun layout(): View {
         val pad = dp(12)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad); fitsSystemWindows = true }
-        heading = TextView(this).apply { textSize = 22f; isAccessibilityHeading = true }
+        heading = TextView(this).apply { textSize = scaledTextSize(22f); isAccessibilityHeading = true }
         root.addView(heading)
         root.addView(row(button("Conversations") { showConversations() }, button("Open chats") { showOpenChats() }, button("New chat") { newChat() }, button("Menu") { showMenu() }))
         accountButton = button("Account") { chooseAccount() }
@@ -305,7 +305,7 @@ class MainActivity : Activity() {
     private fun openMessage(position: Int) {
         val message = shown.getOrNull(position)?.message ?: return
         val body = TextView(this).apply {
-            text = message.content; setTextIsSelectable(true); textSize = 18f; setPadding(dp(16), dp(8), dp(16), dp(8))
+            text = message.content; setTextIsSelectable(true); textSize = scaledTextSize(18f); setPadding(dp(16), dp(8), dp(16), dp(8))
             Linkify.addLinks(this, Linkify.WEB_URLS)
         }
         val links = linksIn(message.content)
@@ -332,6 +332,14 @@ class MainActivity : Activity() {
     private fun actionAdapter(items: MutableList<String>, actions: (Int) -> List<Pair<String, () -> Unit>>) =
         object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, items) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View = super.getView(position, convertView, parent).apply {
+                // simple_list_item_1 does not scale its text, so scale the row here. The row's own
+                // unscaled size is kept in its tag: recycled rows already carry the scaled size,
+                // and the platform default must not be compounded on every bind.
+                if (this is TextView) {
+                    val base = getTag(R.id.text_size_base) as? Float
+                        ?: (textSize / resources.displayMetrics.scaledDensity).also { setTag(R.id.text_size_base, it) }
+                    textSize = base * textSizeMultiplier()
+                }
                 accessibilityDelegate = object : View.AccessibilityDelegate() {
                     override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                         super.onInitializeAccessibilityNodeInfo(host, info)
@@ -433,7 +441,7 @@ class MainActivity : Activity() {
 
     private fun readText(title: String, text: String) {
         val body = TextView(this).apply {
-            this.text = text; setTextIsSelectable(true); textSize = 18f; setPadding(dp(16), dp(8), dp(16), dp(8))
+            this.text = text; setTextIsSelectable(true); textSize = scaledTextSize(18f); setPadding(dp(16), dp(8), dp(16), dp(8))
         }
         AlertDialog.Builder(this).setTitle(title).setView(ScrollView(this).apply { addView(body) })
             .setPositiveButton("Close", null)
@@ -1179,6 +1187,15 @@ class MainActivity : Activity() {
     /** Every preference defaults on except sounds. */
     private fun pref(key: String) = prefs.getBoolean(key, key != ChatController.PREF_SOUNDS)
 
+    /** Multiplier from the text size preference. An unset or unknown value is Default, so existing users see no change. */
+    private fun textSizeMultiplier(): Float {
+        val index = TEXT_SIZE_VALUES.indexOf(prefs.getString(ChatController.PREF_TEXT_SIZE, TEXT_SIZE_VALUES[0]))
+        return TEXT_SIZE_MULTIPLIERS.getOrElse(index) { 1.0f }
+    }
+
+    /** A hardcoded text size, in sp, scaled by the text size preference. */
+    private fun scaledTextSize(base: Float) = base * textSizeMultiplier()
+
     private fun showPreferences() {
         val options = listOf(
             ChatController.PREF_READ_BACK to "Read back each message when it is sent",
@@ -1197,22 +1214,27 @@ class MainActivity : Activity() {
         val archiveValue = input(prefs.getInt(ChatController.PREF_AUTO_ARCHIVE_VALUE, 30).toString(), InputType.TYPE_CLASS_NUMBER)
         val themeBefore = AppTheme.preference(prefs)
         val theme = spinner(AppTheme.LABELS, AppTheme.LABELS[AppTheme.VALUES.indexOf(themeBefore)])
+        val textSizeBefore = prefs.getString(ChatController.PREF_TEXT_SIZE, TEXT_SIZE_VALUES[0])
+        val textSize = spinner(TEXT_SIZE_LABELS, TEXT_SIZE_LABELS[TEXT_SIZE_VALUES.indexOf(textSizeBefore).coerceAtLeast(0)])
         form("Preferences", boxes + labeled("Working sound", workingSound) + labeled("Auto-archive", archiveMode) +
-            labeled("Auto-archive number: days for Archive after N days, conversations to keep for Keep at most N conversations", archiveValue) + labeled("Theme", theme)) {
+            labeled("Auto-archive number: days for Archive after N days, conversations to keep for Keep at most N conversations", archiveValue) + labeled("Theme", theme) + labeled("Text size", textSize)) {
             val mode = archiveModes[archiveMode.selectedItemPosition]
             val number = archiveValue.text.toString().toIntOrNull()
             if (mode != AutoArchiveMode.OFF && (number == null || number < 1)) return@form "Enter an auto-archive number of at least 1, or choose Off for auto-archive."
             val themeAfter = AppTheme.VALUES[theme.selectedItemPosition]
+            val textSizeAfter = TEXT_SIZE_VALUES[textSize.selectedItemPosition]
             prefs.edit().apply {
                 options.forEachIndexed { i, (key, _) -> putBoolean(key, boxes[i].isChecked) }
                 putString(ChatController.PREF_WORKING_SOUND, workingValues[workingSound.selectedItemPosition])
                 putString(ChatController.PREF_AUTO_ARCHIVE_MODE, mode.name)
                 putInt(ChatController.PREF_AUTO_ARCHIVE_VALUE, number ?: 30)
                 putString(ChatController.PREF_THEME, themeAfter)
+                putString(ChatController.PREF_TEXT_SIZE, textSizeAfter)
             }.apply()
             say("Preferences saved")
             // Posted so the form dialog dismisses first; the new theme applies as the screen is rebuilt.
             if (themeAfter != themeBefore) theme.post { recreate() }
+            if (textSizeAfter != textSizeBefore) textSize.post { recreate() }
             null
         }
     }
@@ -1220,7 +1242,7 @@ class MainActivity : Activity() {
     private fun showDiagnostics() {
         val log = controller.diagnostics.read()
         val body = TextView(this).apply {
-            text = log.ifBlank { "No log entries yet." }; setTextIsSelectable(true); textSize = 16f; setPadding(dp(16), dp(8), dp(16), dp(8))
+            text = log.ifBlank { "No log entries yet." }; setTextIsSelectable(true); textSize = scaledTextSize(16f); setPadding(dp(16), dp(8), dp(16), dp(8))
         }
         val scroll = ScrollView(this).apply { addView(body) }
         AlertDialog.Builder(this).setTitle("Diagnostics").setView(scroll)
@@ -1339,7 +1361,7 @@ class MainActivity : Activity() {
             task("Asking aside. Choose Stop to cancel.") { cancel ->
                 val answer = controller.backend(chosen).generate(ChatRequest(chosen, profile, history + ChatMessage("user", text)), cancel) {}
                 ui {
-                    val body = TextView(this).apply { this.text = answer; setTextIsSelectable(true); textSize = 18f; setPadding(dp(16), dp(8), dp(16), dp(8)) }
+                    val body = TextView(this).apply { this.text = answer; setTextIsSelectable(true); textSize = scaledTextSize(18f); setPadding(dp(16), dp(8), dp(16), dp(8)) }
                     AlertDialog.Builder(this).setTitle("Aside answer").setView(ScrollView(this).apply { addView(body) })
                         .setPositiveButton("Close", null).setNeutralButton("Copy") { _, _ -> copy(answer, "Aside answer") }.show()
                 }
@@ -1405,6 +1427,10 @@ class MainActivity : Activity() {
         private const val REQUEST_MODEL = 2
         private const val REQUEST_EXPORT = 3
         private const val COMPACT_KEEP = 6
+        /** Stored values and labels for the text size preference, in the same order. Default scales nothing. */
+        private val TEXT_SIZE_VALUES = listOf("default", "larger", "largest")
+        private val TEXT_SIZE_LABELS = listOf("Default", "Larger", "Largest")
+        private val TEXT_SIZE_MULTIPLIERS = listOf(1.0f, 1.25f, 1.5f)
         /** Survives rotation; attachments wait here until sent. */
         private val pending = mutableListOf<Attachment>()
         private val ACTION_IDS = listOf(R.id.item_action_0, R.id.item_action_1, R.id.item_action_2, R.id.item_action_3, R.id.item_action_4,
