@@ -194,6 +194,7 @@ class ChatController private constructor(private val context:Context) {
         const val PREF_NOTIFY="notify_done"
         const val PREF_CHECK_UPDATES="check_updates"
         const val PREF_WORKING_SOUND="working_sound"
+        const val PREF_TEXT_SIZE="text_size"
         const val EXTRA_CONVERSATION="conversation"
         /** Task key for work outside a chat: downloads, sign-in, compacting, asides. */
         const val OPERATION="\u0000operation"
