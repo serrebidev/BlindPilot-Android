@@ -50,6 +50,34 @@ class StoreTest {
         assertTrue(store.messages(first).isEmpty())
         store.close()
     }
+    @Test fun conversationUsageAccumulatesReportedFieldsOnly() {
+        val store = store()
+        val id = store.newConversation("Usage", "a", "p")
+        assertNull("Nothing reported yet reads as unknown, not zero", store.usageFor(id))
+        store.addUsage(id, TurnUsage(promptTokens = 100, completionTokens = 40, totalTokens = 140, cost = 0.10))
+        store.addUsage(id, TurnUsage(promptTokens = 50, completionTokens = 10, totalTokens = 60))
+        store.addUsage(id, TurnUsage(completionTokens = 5))
+        val usage = store.usageFor(id)!!
+        assertEquals(150L, usage.promptTokens)
+        assertEquals(65L, usage.completionTokens)
+        assertEquals(200L, usage.totalTokens)
+        assertEquals(0.10, usage.cost!!, 1e-9)
+        assertEquals(3, usage.turns)
+        assertEquals("Cost covers one of three turns", 1, usage.costTurns)
+        assertTrue(usage.costPartial)
+        store.close()
+    }
+    @Test fun deleteConversationDeletesItsUsage() {
+        val store = store()
+        val first = store.newConversation("First", "a", "p")
+        val second = store.newConversation("Second", "a", "p")
+        store.addUsage(first, TurnUsage(totalTokens = 10))
+        store.addUsage(second, TurnUsage(totalTokens = 20))
+        store.deleteConversation(first)
+        assertNull(store.usageFor(first))
+        assertEquals(20L, store.usageFor(second)!!.totalTokens)
+        store.close()
+    }
     @Test fun promptsKeepTheirOrderAndMove() {
         val store = store()
         store.savePrompt("b", "2"); store.savePrompt("a", "1"); store.savePrompt("c", "3")

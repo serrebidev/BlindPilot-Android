@@ -48,6 +48,77 @@ enum class ActivityState { RUNNING, DONE }
  */
 data class ToolActivity(val name: String, val summary: String, val subagent: Boolean = false, val state: ActivityState = ActivityState.RUNNING)
 
+/**
+ * What one turn used, as the provider reported it. Every field is nullable: null means the
+ * provider did not report that number, never that it was zero. Nothing here is estimated.
+ */
+data class TurnUsage(
+    val promptTokens: Long? = null,
+    val completionTokens: Long? = null,
+    val totalTokens: Long? = null,
+    val cost: Double? = null,
+)
+
+/** [later]'s reported fields replace this one's; fields it leaves null keep this one's values. */
+fun TurnUsage?.mergedWith(later: TurnUsage?): TurnUsage? {
+    if (later == null) return this
+    if (this == null) return later
+    val prompt = later.promptTokens ?: promptTokens
+    val completion = later.completionTokens ?: completionTokens
+    // A later partial report (Anthropic's message_delta) replaces a count but carries no total;
+    // re-derive the total from the merged counts instead of keeping the earlier partial sum.
+    val total = later.totalTokens
+        ?: if ((later.promptTokens != null || later.completionTokens != null) && prompt != null && completion != null) prompt + completion
+        else totalTokens
+    return TurnUsage(promptTokens = prompt, completionTokens = completion, totalTokens = total, cost = later.cost ?: cost)
+}
+
+/**
+ * Reads a provider `usage` object in any of the shapes the backends speak: chat completions
+ * (prompt_tokens, completion_tokens, total_tokens, cost), the Responses API (input_tokens,
+ * output_tokens, total_tokens) and Anthropic Messages (input_tokens, output_tokens).
+ * Returns null when the object is absent or reports no number at all. A missing total is
+ * summed from reported input and output only; that is arithmetic on reported numbers.
+ */
+fun parseTurnUsage(usage: org.json.JSONObject?): TurnUsage? {
+    if (usage == null) return null
+    fun count(vararg keys: String): Long? = keys.firstNotNullOfOrNull { (usage.opt(it) as? Number)?.toLong() }
+    fun amount(vararg keys: String): Double? = keys.firstNotNullOfOrNull { (usage.opt(it) as? Number)?.toDouble() }
+    val prompt = count("prompt_tokens", "input_tokens")
+    val completion = count("completion_tokens", "output_tokens")
+    val total = count("total_tokens") ?: if (prompt != null && completion != null) prompt + completion else null
+    val cost = amount("cost", "total_cost")
+    if (prompt == null && completion == null && total == null && cost == null) return null
+    return TurnUsage(prompt, completion, total, cost)
+}
+
+/**
+ * Accumulated [TurnUsage] over every turn of one conversation. A field stays null until some
+ * turn reports it, so a sum never invents a number for turns that reported nothing.
+ */
+data class ConversationUsage(
+    val promptTokens: Long? = null,
+    val completionTokens: Long? = null,
+    val totalTokens: Long? = null,
+    val cost: Double? = null,
+    /** Turns that reported any usage at all. */
+    val turns: Int = 0,
+    /** Turns that reported a cost; [cost] is summed over these only. */
+    val costTurns: Int = 0,
+) {
+    /** True when a cost is known but at least one counted turn reported none. */
+    val costPartial: Boolean get() = cost != null && costTurns < turns
+
+    fun plus(turn: TurnUsage): ConversationUsage = ConversationUsage(
+        promptTokens = turn.promptTokens?.let { (promptTokens ?: 0) + it } ?: promptTokens,
+        completionTokens = turn.completionTokens?.let { (completionTokens ?: 0) + it } ?: completionTokens,
+        totalTokens = turn.totalTokens?.let { (totalTokens ?: 0) + it } ?: totalTokens,
+        cost = turn.cost?.let { (cost ?: 0.0) + it } ?: cost,
+        turns = turns + 1,
+        costTurns = costTurns + if (turn.cost != null) 1 else 0,
+    )
+}
+
 data class GenerationEvent(
     val text: String = "",
     val reasoning: String = "",
@@ -60,6 +131,8 @@ data class GenerationEvent(
     val toolSummary: String = "",
     /** True when a TOOL or SUBAGENT event reports that the activity finished. */
     val toolDone: Boolean = false,
+    /** Usage the provider reported for this turn, or null when it reported none. */
+    val usage: TurnUsage? = null,
 )
 
 class Cancellation {

@@ -729,7 +729,7 @@ class MainActivity : Activity() {
     // Menu
 
     private fun showMenu() {
-        val entries = listOf<Pair<String, () -> Unit>>(
+        val entries = mutableListOf<Pair<String, () -> Unit>>(
             "Open chats" to ::showOpenChats, "Next chat" to { cycleChat(1) }, "Previous chat" to { cycleChat(-1) }, "Close chat" to ::closeChat,
             "Archived conversations" to ::showArchivedConversations,
             "Accounts" to ::showAccounts, "Profiles" to ::showProfiles, "On-device models" to ::showLocalModels,
@@ -747,6 +747,12 @@ class MainActivity : Activity() {
             "Check for updates" to { checkForUpdates(quiet = false) }, "Help" to ::showHelp,
             "Report an issue on GitHub" to ::showReportIssue, "About" to ::showAbout,
         )
+        // Shown only when a turn in the current conversation reported usage, matching the rule
+        // that unreported usage stays invisible rather than showing as zero.
+        if (conversationId.isNotEmpty() && controller.conversationUsage(conversationId) != null) {
+            val at = entries.indexOfFirst { it.first == "Usage report" }
+            entries.add(if (at >= 0) at + 1 else entries.size, "Conversation usage" to ::showConversationUsage)
+        }
         pick("Menu", entries.map { it.first }) { entries[it].second() }
     }
 
@@ -1264,6 +1270,26 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Plain-text totals for the current conversation, in the Usage report dialog's style. */
+    private fun showConversationUsage() {
+        val conversation = conversation() ?: return say("Open a conversation first.")
+        val usage = controller.conversationUsage(conversation.id) ?: return say("No usage was reported for this conversation.")
+        val numbers = java.text.NumberFormat.getIntegerInstance(java.util.Locale.US)
+        val lines = mutableListOf("Conversation: ${conversation.title}")
+        val tokens = listOfNotNull(
+            usage.promptTokens?.let { "${numbers.format(it)} in" },
+            usage.completionTokens?.let { "${numbers.format(it)} out" },
+            usage.totalTokens?.let { "${numbers.format(it)} total" },
+        )
+        if (tokens.isNotEmpty()) lines += "Tokens: " + tokens.joinToString(", ")
+        lines += "Turns: ${usage.turns}"
+        usage.cost?.let { cost ->
+            val amount = if (cost >= 0.01 || cost == 0.0) "\$%.2f".format(java.util.Locale.US, cost) else "\$%.4f".format(java.util.Locale.US, cost)
+            lines += "Cost: $amount" + if (usage.costPartial) " (reported for ${usage.costTurns} of ${usage.turns} turns; the full cost may be higher)" else ""
+        }
+        AlertDialog.Builder(this).setTitle("Conversation usage").setMessage(lines.joinToString("\n")).setPositiveButton("Close", null).show()
+    }
+
     /** Summarizes all but the newest messages into a new conversation. The original is not changed. */
     private fun compact() {
         val source = conversation() ?: return say("Open a conversation first.")
@@ -1423,7 +1449,7 @@ class MainActivity : Activity() {
 
             Preferences: in the Menu. Read back each message when it is sent, sounds for sent, answered and failed, a notification when a task finishes while BlindPilot is in the background, and checking for updates at startup.
 
-            Updates: Menu, Check for updates, downloads the new version, checks it against the published SHA-256, and hands it to Android to install. Your accounts and conversations are kept. Usage report, in the Menu, shows an OpenRouter account's usage and balance.
+            Updates: Menu, Check for updates, downloads the new version, checks it against the published SHA-256, and hands it to Android to install. Your accounts and conversations are kept. Usage report, in the Menu, shows an OpenRouter account's usage and balance. Conversation usage, also in the Menu, appears when the provider reported usage for a turn in the current conversation, and shows that conversation's total tokens and cost; nothing is estimated, so a provider that reports no usage shows nothing.
 
             On-device models: open Menu, then On-device models, to import a GGUF file or download one with its SHA-256 checksum. These models work offline.
 

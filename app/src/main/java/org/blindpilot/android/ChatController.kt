@@ -44,6 +44,11 @@ class ChatController private constructor(private val context:Context) {
     /** Tool and subagent rows of each chat's latest response, in arrival order. Shown, never saved, replaced by the next turn. */
     private class Activities(val responseId:Long) { val rows=mutableListOf<ToolActivity>() }
     private val activities = ConcurrentHashMap<String,Activities>()
+    /** Per-conversation usage totals in memory, mirrored to the store as each turn reports usage. */
+    private val usageTotals = ConcurrentHashMap<String,ConversationUsage>()
+    /** The conversation's accumulated reported usage, or null when no turn reported any. */
+    fun conversationUsage(conversationId:String):ConversationUsage? =
+        usageTotals[conversationId] ?: store.usageFor(conversationId)?.also { usageTotals[conversationId]=it }
     private val local by lazy { LocalBackend(context) }
     // One instance keeps model metadata from the last model list for capability checks.
     private val cloud by lazy { CloudBackend(chatGptToken={ a,c -> auth.accessToken(a,c) }) }
@@ -155,6 +160,10 @@ class ChatController private constructor(private val context:Context) {
             TaskService.start(context,cancel,deviceActions)
             val backend=backend(request.account,cancel)
             val events:(GenerationEvent)->Unit={ event ->
+                event.usage?.let { turn ->
+                    usageTotals[conversationId]=(usageTotals[conversationId] ?: store.usageFor(conversationId) ?: ConversationUsage()).plus(turn)
+                    store.addUsage(conversationId,turn)
+                }
                 if(event.text.isNotEmpty()) text.append(event.text)
                 if(event.reasoning.isNotEmpty()) {
                     val started=!thinking.containsKey(conversationId)

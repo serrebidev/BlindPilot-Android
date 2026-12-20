@@ -48,6 +48,27 @@ class ChatControllerTest {
         assertFalse("Activity rows are never saved", store.messages(id).any { it.content.contains("get_weather") })
     }
 
+    @Test fun reportedUsageAccumulatesPerConversationInMemoryAndStore() {
+        val controller = ChatController.get(ApplicationProvider.getApplicationContext<Context>())
+        val store = controller.store
+        val cloud = Account(provider = "ollama", baseUrl = server.url("/v1").toString(), model = "test")
+        val id = store.newConversation("Usage", cloud.id, "")
+        val other = store.newConversation("No usage", cloud.id, "")
+        assertNull(controller.conversationUsage(id))
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"}}]}\n\n" +
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"cost\":0.01}}\n\n" +
+                "data: [DONE]\n\n"))
+        controller.send(id, ChatRequest(cloud, Profile(), listOf(ChatMessage("user", "Question"))), deviceActions = false)
+        val deadline = System.currentTimeMillis() + 15_000
+        while (controller.busy && System.currentTimeMillis() < deadline) Thread.sleep(50)
+        assertFalse(controller.busy)
+        val usage = controller.conversationUsage(id)!!
+        assertEquals(ConversationUsage(10, 5, 15, 0.01, 1, 1), usage)
+        assertEquals("Totals are persisted, not only in memory", usage, store.usageFor(id))
+        assertNull("Another conversation is untouched", controller.conversationUsage(other))
+    }
+
     @Test fun chatsRunSideBySideAndExclusiveWorkWaits() {
         val controller = ChatController.get(ApplicationProvider.getApplicationContext<Context>())
         val store = controller.store

@@ -58,6 +58,59 @@ class CloudBackendTest {
         assertTrue(events.filter { it.text.isNotEmpty() }.all { it.kind == GenerationEventKind.STATUS })
     }
 
+    @Test fun chatStreamFinalChunkUsageIsReportedOnce() {
+        server.enqueue(sse(event("""{"choices":[{"delta":{"content":"Hi"}}]}""") +
+            event("""{"choices":[],"usage":{"prompt_tokens":12300,"completion_tokens":4500,"total_tokens":16800,"cost":0.42}}""") + event("[DONE]")))
+        val events = mutableListOf<GenerationEvent>()
+        assertEquals("Hi", backend.generate(request(), Cancellation(), events::add))
+        val reported = events.mapNotNull { it.usage }
+        assertEquals("Usage is emitted once per turn", 1, reported.size)
+        assertEquals(TurnUsage(12300, 4500, 16800, 0.42), reported.single())
+        val body = JSONObject(server.takeRequest().body.readUtf8())
+        assertTrue("Streaming asks for the usage chunk", body.getJSONObject("stream_options").getBoolean("include_usage"))
+    }
+
+    @Test fun chatNonStreamingUsageIsReported() {
+        server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"Done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"""))
+        val events = mutableListOf<GenerationEvent>()
+        assertEquals("Done", backend.generate(request(profile = Profile(streaming = false)), Cancellation(), events::add))
+        assertEquals(TurnUsage(10, 5, 15, null), events.mapNotNull { it.usage }.single())
+    }
+
+    @Test fun absentUsageStaysUnknown() {
+        server.enqueue(sse(event("""{"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}""") + event("[DONE]")))
+        val events = mutableListOf<GenerationEvent>()
+        backend.generate(request(), Cancellation(), events::add)
+        assertTrue("No usage object means no usage event, not zeroes", events.none { it.usage != null })
+    }
+
+    @Test fun responsesUsageIsReportedFromCompletedEventAndBody() {
+        server.enqueue(sse(event("""{"type":"response.output_text.delta","delta":"Answer"}""") +
+            event("""{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100,"output_tokens":40,"total_tokens":140}}}""")))
+        val events = mutableListOf<GenerationEvent>()
+        assertEquals("Answer", backend.generate(request(account("responses")), Cancellation(), events::add))
+        assertEquals(TurnUsage(100, 40, 140, null), events.mapNotNull { it.usage }.single())
+        server.enqueue(MockResponse().setBody("""{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Again"}]}],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}"""))
+        val plain = mutableListOf<GenerationEvent>()
+        assertEquals("Again", backend.generate(request(account("responses"), Profile(streaming = false)), Cancellation(), plain::add))
+        assertEquals(TurnUsage(7, 3, 10, null), plain.mapNotNull { it.usage }.single())
+    }
+
+    @Test fun messagesUsageMergesStartAndDeltaCounts() {
+        server.enqueue(sse(event("""{"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1}}}""") +
+            event("""{"type":"content_block_delta","delta":{"type":"text_delta","text":"Claude"}}""") +
+            event("""{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}""") +
+            event("""{"type":"message_stop"}""")))
+        val events = mutableListOf<GenerationEvent>()
+        assertEquals("Claude", backend.generate(request(account("messages")), Cancellation(), events::add))
+        assertEquals("The delta count is cumulative, not added to the start count",
+            TurnUsage(100, 42, 142, null), events.mapNotNull { it.usage }.single())
+        server.enqueue(MockResponse().setBody("""{"content":[{"type":"text","text":"Plain"}],"usage":{"input_tokens":9,"output_tokens":4}}"""))
+        val plain = mutableListOf<GenerationEvent>()
+        assertEquals("Plain", backend.generate(request(account("messages"), Profile(streaming = false)), Cancellation(), plain::add))
+        assertEquals(TurnUsage(9, 4, 13, null), plain.mapNotNull { it.usage }.single())
+    }
+
     @Test fun responsesToolItemsEmitToolEvents() {
         server.enqueue(sse(event("""{"type":"response.output_item.added","item":{"type":"web_search_call"}}""") +
             event("""{"type":"response.output_text.delta","delta":"Found"}""") +
