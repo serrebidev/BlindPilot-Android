@@ -162,7 +162,12 @@ class CloudBackend(
                         "error" -> throw failure(data.toString(), null, account)
                         "response.output_text.annotation.added" -> citation(data.optJSONObject("annotation"), sources)
                         "response.output_item.added" -> data.optJSONObject("item")?.let { item ->
-                            if (item.optString("type").endsWith("_call")) emit(GenerationEvent(status = "Remote tool: ${item.optString("type")}"))
+                            if (item.optString("type").endsWith("_call")) {
+                                val type = item.optString("type")
+                                val summary = "Remote tool: $type"
+                                emit(GenerationEvent(status = summary, kind = if (type.contains("subagent")) GenerationEventKind.SUBAGENT else GenerationEventKind.TOOL,
+                                    toolName = item.optString("name").ifBlank { type }, toolSummary = summary))
+                            }
                         }
                     }
                     if (!stream) {
@@ -202,7 +207,8 @@ class CloudBackend(
                     objects(delta.optJSONArray("annotations")).forEach { citation(it, sources) }
                     objects(delta.optJSONArray("tool_calls")).forEach { tool ->
                         val name = tool.optJSONObject("function")?.optString("name").orEmpty().ifBlank { tool.optString("type") }
-                        if (name.isNotBlank() && pendingTools.add(name)) emit(GenerationEvent(status = "Remote tool requested: $name"))
+                        if (name.isNotBlank() && pendingTools.add(name)) emit(GenerationEvent(status = "Remote tool requested: $name",
+                            kind = GenerationEventKind.TOOL, toolName = name, toolSummary = "Remote tool requested: $name"))
                     }
                     if (!stream) finished = true
                 }

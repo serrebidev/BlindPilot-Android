@@ -26,6 +26,28 @@ class ChatControllerTest {
             "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"}}]}\n\n" +
             "data: [DONE]\n\n")
 
+    @Test fun toolEventsBecomeTransientActivityRows() {
+        val controller = ChatController.get(ApplicationProvider.getApplicationContext<Context>())
+        val store = controller.store
+        val cloud = Account(provider = "ollama", baseUrl = server.url("/v1").toString(), model = "test")
+        val id = store.newConversation("Tools", cloud.id, "")
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}]}}]}\n\n" +
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"}}]}\n\n" +
+                "data: [DONE]\n\n"))
+        controller.send(id, ChatRequest(cloud, Profile(), listOf(ChatMessage("user", "Weather?"))), deviceActions = false)
+        val deadline = System.currentTimeMillis() + 15_000
+        while (controller.busy && System.currentTimeMillis() < deadline) Thread.sleep(50)
+        assertFalse(controller.busy)
+        val (responseId, rows) = controller.activities(id)!!
+        assertEquals("Activity belongs to the response it served", store.rows(id).last().id, responseId)
+        assertEquals(1, rows.size)
+        assertEquals("get_weather", rows.single().name)
+        assertFalse(rows.single().subagent)
+        assertEquals("A finished turn leaves no row running", ActivityState.DONE, rows.single().state)
+        assertFalse("Activity rows are never saved", store.messages(id).any { it.content.contains("get_weather") })
+    }
+
     @Test fun chatsRunSideBySideAndExclusiveWorkWaits() {
         val controller = ChatController.get(ApplicationProvider.getApplicationContext<Context>())
         val store = controller.store
