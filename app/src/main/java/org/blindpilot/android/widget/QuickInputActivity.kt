@@ -28,9 +28,9 @@ import java.io.File
  * when BlindPilot is not in the foreground. This screen then opens
  * MainActivity on the new conversation, where the reply lands.
  *
- * There is no Dictate button: the app has no RecognizerIntent flow to reuse,
- * and dictation already reaches this screen the same way it reaches the main
- * composer, through the keyboard into the labelled message field.
+ * There is no Dictate button on this screen: the main composer's Dictate
+ * button covers dictation in the full app, and keyboard dictation also
+ * reaches this screen through the labelled message field.
  */
 class QuickInputActivity : Activity() {
     private lateinit var controller: ChatController
