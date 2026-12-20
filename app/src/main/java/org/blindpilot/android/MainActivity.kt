@@ -3,6 +3,7 @@ package org.blindpilot.android
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.speech.RecognizerIntent
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -35,6 +37,7 @@ import org.blindpilot.android.local.ModelCatalog
 import org.blindpilot.android.local.ModelManager
 import org.blindpilot.android.schedule.ScheduleActivity
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 class MainActivity : Activity() {
@@ -141,6 +144,7 @@ class MainActivity : Activity() {
             }
         }
         root.addView(labeled("Message", composer))
+        root.addView(row(button("Dictate") { dictate() }.apply { contentDescription = "Dictate message" }))
         deviceActions = CheckBox(this).apply { text = "Let the model operate this device" }
         root.addView(deviceActions)
         root.addView(row(button("Send") { send() }, button("Save as prompt and send") { savePromptAndSend() }, button("Stop") { stop() }))
@@ -272,6 +276,44 @@ class MainActivity : Activity() {
         composer.setText("")
         store.setDraft(conversationId, "")
         refresh()
+    }
+
+    /**
+     * Opens the system speech recognition UI. The recognition app handles the
+     * microphone itself, so this app needs no audio permission. The result is
+     * handled in [onDictationResult]: words are appended to the composer and
+     * never sent; the user still chooses Send themselves.
+     */
+    private fun dictate() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak your message")
+        }
+        if (intent.resolveActivity(packageManager) == null) {
+            say("Dictation is not available: no speech recognition app is installed on this device.")
+            return
+        }
+        try {
+            startActivityForResult(intent, REQUEST_DICTATE)
+        } catch (e: ActivityNotFoundException) {
+            say("Dictation is not available: no speech recognition app is installed on this device.")
+        }
+    }
+
+    /** Appends a finished dictation to the composer, cursor at the end, focus back in the field. Nothing is sent. */
+    private fun onDictationResult(resultCode: Int, data: Intent?) {
+        if (resultCode != RESULT_OK) return // The user backed out of the recognizer; the composer is unchanged.
+        val dictated = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
+        val updated = Dictation.append(composer.text.toString(), dictated)
+        if (updated == composer.text.toString()) {
+            say("Dictation did not add any text.")
+            return
+        }
+        composer.setText(updated)
+        composer.setSelection(updated.length)
+        composer.requestFocus()
+        say("Dictated text added to your message. Review it, then choose Send to send it.")
     }
 
     private fun stop() = when {
@@ -1419,6 +1461,8 @@ class MainActivity : Activity() {
     @Deprecated("Framework Activity result callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
+        // Dictation results carry text extras, not a document Uri, so they are handled before the Uri check.
+        if (requestCode == REQUEST_DICTATE) { onDictationResult(resultCode, data); return }
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
@@ -1459,6 +1503,7 @@ class MainActivity : Activity() {
         private const val REQUEST_ATTACH = 1
         private const val REQUEST_MODEL = 2
         private const val REQUEST_EXPORT = 3
+        private const val REQUEST_DICTATE = 4
         private const val COMPACT_KEEP = 6
         /** Stored values and labels for the text size preference, in the same order. Default scales nothing. */
         private val TEXT_SIZE_VALUES = listOf("default", "larger", "largest")
@@ -1523,6 +1568,8 @@ class MainActivity : Activity() {
             Device assistance: turn on BlindPilot device assistance in Android Accessibility settings, then check Let the model operate this device before sending. You approve every action. Your screen reader stays on.
 
             Reporting a problem: open Menu, then Report an issue on GitHub, and type a title and a description. Open GitHub shows GitHub's new issue page with both filled in and your BlindPilot version and device added. Sign in on GitHub and press Create.
+
+            Dictate: the Dictate button under the Message field opens Android's speech recognition. Speak, and the words are added to the end of whatever is already in the field; nothing is sent until you choose Send. The recognition app handles the microphone, so BlindPilot needs no audio permission. If no speech recognition app is installed, BlindPilot says so and the field is unchanged.
 
             Quote in new message: a message action for your messages and responses. It puts the message in the Message field as plain text with every line starting with "> ", followed by a blank line, and moves focus there so you can add your reply and send.
 
