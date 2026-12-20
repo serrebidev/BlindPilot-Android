@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Launcher only: one labelled, tappable element. There is deliberately no
+    input field here; RemoteViews text entry is not usable with TalkBack.
+    Tapping opens QuickInputActivity, where the message is written and sent.
+-->
+<Button xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_quick_input_button"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:text="@string/widget_quick_input_label"
+    android:contentDescription="@string/widget_quick_input_label" />
