@@ -32,6 +32,7 @@ import org.blindpilot.android.data.Conversation
 import org.blindpilot.android.data.MessageRow
 import org.blindpilot.android.local.ModelCatalog
 import org.blindpilot.android.local.ModelManager
+import org.blindpilot.android.schedule.ScheduleActivity
 import java.io.File
 import java.util.UUID
 
@@ -689,6 +690,7 @@ class MainActivity : Activity() {
         val entries = listOf<Pair<String, () -> Unit>>(
             "Open chats" to ::showOpenChats, "Next chat" to { cycleChat(1) }, "Previous chat" to { cycleChat(-1) }, "Close chat" to ::closeChat,
             "Accounts" to ::showAccounts, "Profiles" to ::showProfiles, "On-device models" to ::showLocalModels,
+            "Scheduled prompts" to { startActivity(Intent(this, ScheduleActivity::class.java)) },
             "Hermes sessions" to ::showHermesSessions, "Hermes commands" to ::showHermesCommands,
             "Rename conversation" to { conversation()?.let { c -> textPrompt("Conversation title", c.title) { store.rename(c.id, it) } } ?: say("Open a conversation first.") },
             "Export conversation" to { if (conversationId.isEmpty()) say("Open a conversation first.") else export(conversationId) },
