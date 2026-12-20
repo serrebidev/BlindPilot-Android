@@ -71,6 +71,8 @@ class MainActivity : Activity() {
     private fun keepOpen(id: String) { if (id.isNotEmpty() && id !in openChats) openChats = openChats + id }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // The theme must be set before the content view is built.
+        AppTheme.apply(this)
         super.onCreate(savedInstanceState)
         controller = ChatController.get(this)
         setContentView(layout())
@@ -1193,18 +1195,24 @@ class MainActivity : Activity() {
         val currentArchiveMode = runCatching { AutoArchiveMode.valueOf(prefs.getString(ChatController.PREF_AUTO_ARCHIVE_MODE, AutoArchiveMode.OFF.name) ?: AutoArchiveMode.OFF.name) }.getOrDefault(AutoArchiveMode.OFF)
         val archiveMode = spinner(archiveLabels, archiveLabels[archiveModes.indexOf(currentArchiveMode)])
         val archiveValue = input(prefs.getInt(ChatController.PREF_AUTO_ARCHIVE_VALUE, 30).toString(), InputType.TYPE_CLASS_NUMBER)
+        val themeBefore = AppTheme.preference(prefs)
+        val theme = spinner(AppTheme.LABELS, AppTheme.LABELS[AppTheme.VALUES.indexOf(themeBefore)])
         form("Preferences", boxes + labeled("Working sound", workingSound) + labeled("Auto-archive", archiveMode) +
-            labeled("Auto-archive number: days for Archive after N days, conversations to keep for Keep at most N conversations", archiveValue)) {
+            labeled("Auto-archive number: days for Archive after N days, conversations to keep for Keep at most N conversations", archiveValue) + labeled("Theme", theme)) {
             val mode = archiveModes[archiveMode.selectedItemPosition]
             val number = archiveValue.text.toString().toIntOrNull()
             if (mode != AutoArchiveMode.OFF && (number == null || number < 1)) return@form "Enter an auto-archive number of at least 1, or choose Off for auto-archive."
+            val themeAfter = AppTheme.VALUES[theme.selectedItemPosition]
             prefs.edit().apply {
                 options.forEachIndexed { i, (key, _) -> putBoolean(key, boxes[i].isChecked) }
                 putString(ChatController.PREF_WORKING_SOUND, workingValues[workingSound.selectedItemPosition])
                 putString(ChatController.PREF_AUTO_ARCHIVE_MODE, mode.name)
                 putInt(ChatController.PREF_AUTO_ARCHIVE_VALUE, number ?: 30)
+                putString(ChatController.PREF_THEME, themeAfter)
             }.apply()
             say("Preferences saved")
+            // Posted so the form dialog dismisses first; the new theme applies as the screen is rebuilt.
+            if (themeAfter != themeBefore) theme.post { recreate() }
             null
         }
     }

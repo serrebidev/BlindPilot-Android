@@ -241,6 +241,8 @@ class ChatController private constructor(private val context:Context) {
         const val PREF_WORKING_SOUND="working_sound"
         const val PREF_AUTO_ARCHIVE_MODE="auto_archive_mode"
         const val PREF_AUTO_ARCHIVE_VALUE="auto_archive_value"
+        /** Theme preference: one of [AppTheme.LIGHT], [AppTheme.DARK], [AppTheme.SYSTEM]. Defaults to light. */
+        const val PREF_THEME="theme"
         const val EXTRA_CONVERSATION="conversation"
         /** Task key for work outside a chat: downloads, sign-in, compacting, asides. */
         const val OPERATION="\u0000operation"
