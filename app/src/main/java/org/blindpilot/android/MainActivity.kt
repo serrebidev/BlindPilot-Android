@@ -971,7 +971,7 @@ class MainActivity : Activity() {
 
     private fun chooseModel() {
         val account = currentAccount() ?: return say("Add an account first: open Menu, then Accounts.")
-        fun save(model: String) { store.saveAccount(account.copy(model = model)); reloadAccounts(); refresh(); say("Model set to ${modelName(account.copy(model = model))}") }
+        fun save(model: String) { recordRecentModel(model); store.saveAccount(account.copy(model = model)); reloadAccounts(); refresh(); say("Model set to ${modelName(account.copy(model = model))}") }
         when (account.provider) {
             "samsung" -> say(SAMSUNG_PENDING)
             "local" -> {
@@ -989,6 +989,22 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun favouriteModels() = ModelPickerGroups.decode(prefs.getString(FAVOURITE_MODELS_KEY, "").orEmpty())
+
+    private fun recentModels() = ModelPickerGroups.decode(prefs.getString(RECENT_MODELS_KEY, "").orEmpty())
+
+    /** Records [model] as most recently used, so the picker can offer it again near the top. */
+    private fun recordRecentModel(model: String) {
+        if (model.isBlank()) return
+        prefs.edit().putString(RECENT_MODELS_KEY, ModelPickerGroups.encode(ModelPickerGroups.recordRecent(recentModels(), model))).apply()
+    }
+
+    private fun toggleFavouriteModel(model: String) {
+        val favourites = ModelPickerGroups.toggleFavourite(favouriteModels(), model)
+        prefs.edit().putString(FAVOURITE_MODELS_KEY, ModelPickerGroups.encode(favourites)).apply()
+        say(if (model in favourites) "$model added to favourites" else "$model removed from favourites")
+    }
+
     private fun showModels(ids: List<String>, dates: Map<String, Long>, current: String, save: (String) -> Unit) {
         val order = prefs.getString("model_sort", MODEL_SORTS.first()).orEmpty()
         val sorted = when (order) {
@@ -998,9 +1014,25 @@ class MainActivity : Activity() {
             else -> ids.sortedWith(String.CASE_INSENSITIVE_ORDER)
         }
         val undated = order.endsWith("first") && dates.values.none { it > 0 }
-        searchList("Models, $order${if (undated) "; this provider gives no dates" else ""}", sorted,
+        // Favourites pin to the top, then recent models, then the rest in the chosen sort order.
+        // Each row says its group in the label, in the same style as pinned conversations.
+        val entries = ModelPickerGroups.arrange(sorted, favouriteModels(), recentModels())
+        val labels = entries.map { entry ->
+            entry.model + when (entry.group) {
+                ModelPickerGroups.GROUP_FAVOURITE -> ", favourite"
+                ModelPickerGroups.GROUP_RECENT -> ", recent"
+                else -> ""
+            }
+        }
+        searchList("Models, $order${if (undated) "; this provider gives no dates" else ""}", labels,
             "Enter model ID" to { textPrompt("Model ID", current) { save(it) } },
-            "Sort" to { pick("Sort models", MODEL_SORTS) { prefs.edit().putString("model_sort", MODEL_SORTS[it]).apply(); showModels(ids, dates, current, save) } }) { save(sorted[it]) }
+            "Sort" to { pick("Sort models", MODEL_SORTS) { prefs.edit().putString("model_sort", MODEL_SORTS[it]).apply(); showModels(ids, dates, current, save) } },
+            actions = { index ->
+                val entry = entries[index]
+                listOf((if (entry.group == ModelPickerGroups.GROUP_FAVOURITE) "Remove from favourites" else "Add to favourites") to {
+                    toggleFavouriteModel(entry.model); showModels(ids, dates, current, save)
+                })
+            }) { save(entries[it].model) }
     }
 
     // Profiles
@@ -1515,6 +1547,8 @@ class MainActivity : Activity() {
             R.id.item_action_5, R.id.item_action_6, R.id.item_action_7, R.id.item_action_8, R.id.item_action_9, R.id.item_action_10,
             R.id.item_action_11, R.id.item_action_12, R.id.item_action_13, R.id.item_action_14, R.id.item_action_15)
         private val MODEL_SORTS = listOf("A to Z", "Z to A", "Newest first", "Oldest first")
+        private const val FAVOURITE_MODELS_KEY = "model_favourites"
+        private const val RECENT_MODELS_KEY = "model_recents"
         const val SAMSUNG_PENDING = "Samsung Galaxy AI needs Samsung's partner SDK. Your registration is pending approval. This account type becomes available in an update after Samsung grants access."
         /** List id of the transient Thinking row; stored message ids are positive. */
         private const val THINKING_ROW = -1L
@@ -1524,6 +1558,8 @@ class MainActivity : Activity() {
             BlindPilot chats with cloud AI services, a remote Hermes agent, and models that run on this tablet.
 
             Getting started: open Menu, then Accounts, and add an account. Choose a model with the Model button. Write in the Message field and choose Send.
+
+            Model picker: favourite models are listed first, labelled favourite, then the models you used most recently, labelled recent, then all models in the chosen sort order. Long press a model, or use its actions with TalkBack, and choose Add to favourites or Remove from favourites.
 
             Reading answers: the Messages list shows a short preview of each message. Activate a message to read all of it, select text, copy, share, or open its links and code blocks.
 
@@ -1576,4 +1612,45 @@ class MainActivity : Activity() {
             Keyboard: Control+Enter sends. In Preferences, Enter sends the message (hardware keyboard) makes a plain Enter in the Message field send too; while it is on, Enter does not insert a new line, and Shift+Enter does. Control+N or Control+T starts a new chat. Control+Tab and Control+Shift+Tab switch open chats. Control+W closes the current chat. Control+L lists conversations. Control+M opens the menu. Control+R jumps to the latest response. Control+Shift+R repeats the last announcement. Escape stops this chat's task.
         """.trimIndent()
     }
+}
+
+/**
+ * Pure ordering and persistence logic for the model picker's favourite and recent groups.
+ * Kept free of Android types so it can be unit tested directly. Lists are stored in
+ * SharedPreferences as newline-joined model IDs (model IDs never contain newlines).
+ */
+object ModelPickerGroups {
+    const val GROUP_FAVOURITE = "favourite"
+    const val GROUP_RECENT = "recent"
+    const val GROUP_ALL = ""
+    const val MAX_RECENTS = 5
+
+    data class Entry(val model: String, val group: String)
+
+    /**
+     * Favourites first (in stored favourite order), then recents (most recent first,
+     * excluding favourites), then the remaining [models] in their given order.
+     * Models not in [models] are dropped, and no model appears twice.
+     */
+    fun arrange(models: List<String>, favourites: List<String>, recents: List<String>): List<Entry> {
+        val available = models.toSet()
+        val favouriteGroup = favourites.filter { it in available }.distinct()
+        val recentGroup = recents.filter { it in available && it !in favouriteGroup }.distinct().take(MAX_RECENTS)
+        val placed = favouriteGroup.toSet() + recentGroup.toSet()
+        return favouriteGroup.map { Entry(it, GROUP_FAVOURITE) } +
+            recentGroup.map { Entry(it, GROUP_RECENT) } +
+            models.filter { it !in placed }.map { Entry(it, GROUP_ALL) }
+    }
+
+    /** Adds [model] to [favourites], or removes it when already present. */
+    fun toggleFavourite(favourites: List<String>, model: String): List<String> =
+        if (model in favourites) favourites - model else favourites + model
+
+    /** Puts [model] first in [recents], deduplicated and capped at [MAX_RECENTS]. */
+    fun recordRecent(recents: List<String>, model: String, max: Int = MAX_RECENTS): List<String> =
+        (listOf(model) + recents.filter { it != model }).take(max)
+
+    fun encode(models: List<String>): String = models.joinToString("\n")
+
+    fun decode(raw: String): List<String> = raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 }
