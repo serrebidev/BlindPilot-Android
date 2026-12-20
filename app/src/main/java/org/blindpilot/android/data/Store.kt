@@ -116,7 +116,6 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
                 if(c.isNull(2)) null else c.getLong(2),
                 if(c.isNull(3)) null else c.getDouble(3),
                 c.getInt(4), c.getInt(5))
->>>>>>> origin/port/conversation-usage
         }
     }
     private fun createConversationGroups(db: SQLiteDatabase) {
