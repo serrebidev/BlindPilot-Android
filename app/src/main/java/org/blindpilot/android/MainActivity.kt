@@ -52,7 +52,7 @@ class MainActivity : Activity() {
     private lateinit var composer: EditText
     private lateinit var deviceActions: CheckBox
     private var rows = listOf<MessageRow>()
-    /** [rows] plus the transient Thinking row; list positions index this. */
+    /** [rows] plus the transient Thinking and tool rows; list positions index this. */
     private var shown = listOf<MessageRow>()
     private var accounts = listOf<Account>()
     private var seenRevision = -1
@@ -181,10 +181,20 @@ class MainActivity : Activity() {
         controller.viewing = conversationId
         val latest = if (conversation == null) emptyList() else store.rows(conversation.id)
         val thinking = conversation?.let { controller.thinking(it.id) }
-        val display = if (thinking == null) latest else latest.flatMap {
-            if (it.id != thinking.first) listOf(it)
-            else listOf(MessageRow(THINKING_ROW, ChatMessage("thinking", thinking.second), if (it.state == "streaming") "streaming" else "complete"), it)
+        val activity = conversation?.let { controller.activities(it.id) }
+        // Transient rows of the latest response, before it: the Thinking row, then one row per tool or subagent.
+        fun extras(response: MessageRow): List<MessageRow> {
+            val extra = mutableListOf<MessageRow>()
+            if (thinking != null && thinking.first == response.id)
+                extra += MessageRow(THINKING_ROW, ChatMessage("thinking", thinking.second), if (response.state == "streaming") "streaming" else "complete")
+            if (activity != null && activity.first == response.id) activity.second.forEachIndexed { index, tool ->
+                extra += MessageRow(ACTIVITY_ROW_FIRST - index,
+                    ChatMessage(if (tool.subagent) "subagent" else "tool", tool.name + if (tool.summary.isBlank()) "" else "\n" + tool.summary),
+                    if (tool.state == ActivityState.RUNNING) "running" else "done")
+            }
+            return extra
         }
+        val display = latest.flatMap { row -> extras(row) + row }
         if (latest != rows || display != shown) { rows = latest; shown = display; adapter.clear(); adapter.addAll(shown.map(::summary)) }
         if (statusView.text.toString() != controller.status) statusView.text = controller.status
         attachmentsView.text = if (pending.isEmpty()) "No attachments" else "Attachments: " + pending.joinToString { it.name }
@@ -204,6 +214,11 @@ class MainActivity : Activity() {
             // Thinking runs longer than the answer; the row says how much, and opening it reads it.
             val words = message.content.split(Regex("\\s+")).count { it.isNotEmpty() }
             return "Thinking$note: $words ${if (words == 1) "word" else "words"}. Open to read."
+        }
+        if (message.role == "tool" || message.role == "subagent") {
+            // One row per tool or subagent: name and state in the list, the full summary on opening.
+            val label = if (message.role == "subagent") "Subagent" else "Tool"
+            return "$label: ${message.content.lineSequence().first()}, ${if (state == "running") "running" else "done"}. Open to read."
         }
         val files = if (message.attachments.isEmpty()) "" else " Attachments: " + message.attachments.joinToString { it.name } + "."
         val text = message.content.ifBlank { "No text yet." }
@@ -296,7 +311,7 @@ class MainActivity : Activity() {
         if (links.isNotEmpty()) box.addView(button("Links (${links.size})") { pick("Links", links) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(links[it]))) } })
         if (code.isNotEmpty()) box.addView(button("Code blocks (${code.size})") { pick("Code blocks", code.mapIndexed { i, c -> "Block ${i + 1}: " + c.lineSequence().first().take(80) }) { copy(code[it], "Code block") } })
         box.addView(body)
-        AlertDialog.Builder(this).setTitle(when (message.role) { "user" -> "Your message"; "thinking" -> "Thinking"; "system" -> "Summary"; else -> "Assistant message" })
+        AlertDialog.Builder(this).setTitle(when (message.role) { "user" -> "Your message"; "thinking" -> "Thinking"; "tool" -> "Tool"; "subagent" -> "Subagent"; "system" -> "Summary"; else -> "Assistant message" })
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Close", null)
             .setNeutralButton("Copy") { _, _ -> copy(message.content, "Message") }
@@ -336,7 +351,7 @@ class MainActivity : Activity() {
         val row = shown.getOrNull(position) ?: return emptyList()
         val text = row.message.content
         val actions = mutableListOf<Pair<String, () -> Unit>>("Read all" to { openMessage(position) }, "Copy" to { copy(text, "Message") })
-        if (row.state == "streaming" || row.message.role == "thinking") return actions
+        if (row.state == "streaming" || row.message.role in setOf("thinking", "tool", "subagent")) return actions
         if (row.message.role == "assistant") {
             actions += "Regenerate" to { regenerate(row) }
             actions += "Retry from here" to { rows.lastOrNull { it.id < row.id && it.message.role == "user" }?.let(::retryFrom) ?: say("There is no message of yours before this response.") }
@@ -1325,6 +1340,8 @@ class MainActivity : Activity() {
         const val SAMSUNG_PENDING = "Samsung Galaxy AI needs Samsung's partner SDK. Your registration is pending approval. This account type becomes available in an update after Samsung grants access."
         /** List id of the transient Thinking row; stored message ids are positive. */
         private const val THINKING_ROW = -1L
+        /** List ids of the transient tool and subagent rows count down from here, one per activity. */
+        private const val ACTIVITY_ROW_FIRST = -2L
         private val HELP = """
             BlindPilot chats with cloud AI services, a remote Hermes agent, and models that run on this tablet.
 
@@ -1355,6 +1372,8 @@ class MainActivity : Activity() {
             Open chats: like tabs. Every conversation you open or start stays in Open chats until you close it. Each chat can work on its own answer while you read or write in another; when one finishes off screen, the status names it. Control+Tab and Control+Shift+Tab move to the next and previous open chat, Control+W closes the current one without deleting it, and the Open chats button lists them with Switch to and Close. Device control, on-device models, and Hermes run one at a time.
 
             Thinking: when a model shares its thinking, a Thinking row appears before the answer, says how many words it has, and opens to read or copy. It is said once when it starts, never read aloud as it streams, and it is not saved.
+
+            Tools: when a response uses a tool or a subagent, one row per tool or subagent appears before the answer, with its name and whether it is running or done. Activate a row to read the tool name and its summary in full. A tool is announced once on the status line when it starts; the rows themselves are not saved.
 
             Working sound: in Preferences, Working sound can play a short soft tone every 2 seconds or every 5 seconds while a request runs, so you know BlindPilot is still working. It is off by default and never speaks or changes the announcements.
 

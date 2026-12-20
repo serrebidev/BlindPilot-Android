@@ -348,7 +348,8 @@ class HermesBackend(
                 "tool.start", "tool.complete" -> {
                     val name = payload.optString("name", "tool")
                     val summary = firstText(payload, "summary", "context", "args_text", "result_text").take(4000)
-                    onEvent(GenerationEvent(status = safe("$name${if (summary.isBlank()) "" else ": $summary"}")))
+                    onEvent(GenerationEvent(status = safe("$name${if (summary.isBlank()) "" else ": $summary"}"),
+                        kind = GenerationEventKind.TOOL, toolName = safe(name), toolSummary = safe(summary), toolDone = kind == "tool.complete"))
                 }
                 "approval.request", "clarify.request", "sudo.request", "secret.request" -> question(kind.removeSuffix(".request"), payload, null)
                 "message.complete" -> {
@@ -361,7 +362,11 @@ class HermesBackend(
                 }
                 "error" -> throw IOException(safe(firstText(payload, "message", "error").ifBlank { "Hermes turn failed." }))
                 else -> if (kind.startsWith("subagent.")) {
-                    onEvent(GenerationEvent(status = safe("Hermes subagent ${kind.substringAfter('.')}: " + firstText(payload, "text", "summary", "goal", "tool_name"))))
+                    val phase = kind.substringAfter('.')
+                    val detail = firstText(payload, "text", "summary", "goal", "tool_name")
+                    onEvent(GenerationEvent(status = safe("Hermes subagent $phase: $detail"),
+                        kind = GenerationEventKind.SUBAGENT, toolName = safe(payload.optString("tool_name").ifBlank { "Hermes subagent" }),
+                        toolSummary = safe(detail), toolDone = phase in setOf("complete", "completed", "finished", "done", "error", "failed")))
                 }
             }
         }

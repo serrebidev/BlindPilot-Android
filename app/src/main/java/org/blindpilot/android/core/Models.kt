@@ -36,7 +36,31 @@ data class Profile(
 data class Attachment(val name: String, val mimeType: String, val path: String)
 data class ChatMessage(val role: String, val content: String, val attachments: List<Attachment> = emptyList())
 data class ChatRequest(val account: Account, val profile: Profile, val messages: List<ChatMessage>, val jsonOutput: Boolean = false)
-data class GenerationEvent(val text: String = "", val reasoning: String = "", val status: String = "")
+/** What a [GenerationEvent] describes: a plain status line, or one tool or subagent activity. */
+enum class GenerationEventKind { STATUS, TOOL, SUBAGENT }
+
+/** Whether a tool or subagent activity is still running or has finished. */
+enum class ActivityState { RUNNING, DONE }
+
+/**
+ * One tool or subagent activity of a response, shown as its own row while that response is the
+ * chat's latest. Transient like the Thinking text: never saved, replaced by the next turn.
+ */
+data class ToolActivity(val name: String, val summary: String, val subagent: Boolean = false, val state: ActivityState = ActivityState.RUNNING)
+
+data class GenerationEvent(
+    val text: String = "",
+    val reasoning: String = "",
+    val status: String = "",
+    /** [GenerationEventKind.STATUS] unless the event is one tool or subagent activity. */
+    val kind: GenerationEventKind = GenerationEventKind.STATUS,
+    /** Tool or subagent name for TOOL and SUBAGENT events; blank otherwise. */
+    val toolName: String = "",
+    /** One-line detail for TOOL and SUBAGENT events, read in full when the row is opened. */
+    val toolSummary: String = "",
+    /** True when a TOOL or SUBAGENT event reports that the activity finished. */
+    val toolDone: Boolean = false,
+)
 
 class Cancellation {
     @Volatile var cancelled: Boolean = false

@@ -39,6 +39,9 @@ class ChatController private constructor(private val context:Context) {
     /** Thinking behind each chat's latest response. Shown, never saved, replaced by the next turn. */
     private class Thinking(val responseId:Long) { val text=StringBuilder() }
     private val thinking = ConcurrentHashMap<String,Thinking>()
+    /** Tool and subagent rows of each chat's latest response, in arrival order. Shown, never saved, replaced by the next turn. */
+    private class Activities(val responseId:Long) { val rows=mutableListOf<ToolActivity>() }
+    private val activities = ConcurrentHashMap<String,Activities>()
     private val local by lazy { LocalBackend(context) }
     // One instance keeps model metadata from the last model list for capability checks.
     private val cloud by lazy { CloudBackend(chatGptToken={ a,c -> auth.accessToken(a,c) }) }
@@ -51,6 +54,9 @@ class ChatController private constructor(private val context:Context) {
     @Volatile var viewing = ""
     fun statusOf(conversationId:String) = chatStatus[conversationId]
     fun thinking(conversationId:String):Pair<Long,String>? = thinking[conversationId]?.let { t -> t.responseId to synchronized(t.text) { t.text.toString() } }
+    /** The latest response's id and its tool and subagent rows, or null when it used none. */
+    fun activities(conversationId:String):Pair<Long,List<ToolActivity>>? = activities[conversationId]?.takeIf { synchronized(it.rows) { it.rows.isNotEmpty() } }
+        ?.let { a -> a.responseId to synchronized(a.rows) { a.rows.toList() } }
     @Volatile var revision = 0; private set
     @Volatile var pending:PendingQuestion? = null; private set
     /** True while the main screen is showing; finished tasks notify only when it is not. */
@@ -118,7 +124,7 @@ class ChatController private constructor(private val context:Context) {
         // Device control, the on-device model and Hermes questions each hold one shared resource, so they run alone.
         val exclusive=deviceActions || request.account.provider in setOf("local","hermes","samsung")
         val cancel=claim(conversationId,exclusive)
-        viewing=conversationId; thinking.remove(conversationId)
+        viewing=conversationId; thinking.remove(conversationId); activities.remove(conversationId)
         try {
             if(saveUser) store.addMessage(conversationId,request.messages.last())
             val responseId=store.addMessage(conversationId,ChatMessage("assistant",""),"streaming")
@@ -140,6 +146,17 @@ class ChatController private constructor(private val context:Context) {
                     // Said once when it starts; the words are on screen to read, not streamed aloud.
                     if(started) chatStatus(conversationId,"Thinking")
                 }
+                if(event.kind!=GenerationEventKind.STATUS && event.toolName.isNotBlank()) {
+                    // One row per tool or subagent; a completion event closes its still-running row.
+                    // The status line below still announces the start, exactly as before.
+                    val a=activities.getOrPut(conversationId) { Activities(responseId) }
+                    synchronized(a.rows) {
+                        val subagent=event.kind==GenerationEventKind.SUBAGENT
+                        val open=a.rows.indexOfLast { it.name==event.toolName && it.subagent==subagent && it.state==ActivityState.RUNNING }
+                        if(event.toolDone && open>=0) a.rows[open]=a.rows[open].copy(state=ActivityState.DONE,summary=event.toolSummary.ifBlank { a.rows[open].summary })
+                        else a.rows+=ToolActivity(event.toolName,event.toolSummary,subagent,if(event.toolDone) ActivityState.DONE else ActivityState.RUNNING)
+                    }
+                }
                 if(event.status.isNotEmpty()) chatStatus(conversationId,event.status)
                 if(System.currentTimeMillis()-savedAt>750) { store.updateMessage(responseId,text.toString(),"streaming");savedAt=System.currentTimeMillis();changed() }
             }
@@ -157,6 +174,8 @@ class ChatController private constructor(private val context:Context) {
             done(conversationId,if(stopped) "Stopped" else message)
             if(!stopped) finished(conversationId,false,message)
         } finally {
+            // Nothing is still running once the turn ends, however it ended.
+            activities[conversationId]?.let { a -> synchronized(a.rows) { for(i in a.rows.indices) if(a.rows[i].state==ActivityState.RUNNING) a.rows[i]=a.rows[i].copy(state=ActivityState.DONE) } }
             TaskService.stop(context,cancel);tasks.remove(conversationId);revision++;changed()
         }
     }

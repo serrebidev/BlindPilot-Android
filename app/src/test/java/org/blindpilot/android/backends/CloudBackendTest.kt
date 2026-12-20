@@ -43,6 +43,33 @@ class CloudBackendTest {
         assertEquals("system", body.getJSONArray("messages").getJSONObject(0).getString("role"))
     }
 
+    @Test fun chatToolCallsEmitToolEvents() {
+        server.enqueue(sse(event("""{"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"get_weather","arguments":"{}"}}]}}]}""") +
+            event("""{"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"get_weather","arguments":"{}"}}]}}]}""") +
+            event("""{"choices":[{"delta":{"content":"Sunny"},"finish_reason":"stop"}]}""") + event("[DONE]")))
+        val events = mutableListOf<GenerationEvent>()
+        assertEquals("Sunny", backend.generate(request(), Cancellation(), events::add))
+        val tools = events.filter { it.kind == GenerationEventKind.TOOL }
+        assertEquals("A repeated tool call is one activity", 1, tools.size)
+        assertEquals("get_weather", tools.single().toolName)
+        assertEquals("Remote tool requested: get_weather", tools.single().status)
+        assertEquals(tools.single().status, tools.single().toolSummary)
+        assertFalse(tools.single().toolDone)
+        assertTrue(events.filter { it.text.isNotEmpty() }.all { it.kind == GenerationEventKind.STATUS })
+    }
+
+    @Test fun responsesToolItemsEmitToolEvents() {
+        server.enqueue(sse(event("""{"type":"response.output_item.added","item":{"type":"web_search_call"}}""") +
+            event("""{"type":"response.output_text.delta","delta":"Found"}""") +
+            event("""{"type":"response.completed","response":{"status":"completed"}}""")))
+        val events = mutableListOf<GenerationEvent>()
+        assertEquals("Found", backend.generate(request(account("responses")), Cancellation(), events::add))
+        val tools = events.filter { it.kind == GenerationEventKind.TOOL }
+        assertEquals(1, tools.size)
+        assertEquals("web_search_call", tools.single().toolName)
+        assertEquals("Remote tool: web_search_call", tools.single().status)
+    }
+
     @Test fun responsesStreamRequiresCompletion() {
         server.enqueue(sse(event("""{"type":"response.output_text.delta","delta":"Answer"}""") + event("""{"type":"response.completed","response":{"status":"completed"}}""")))
         assertEquals("Answer", backend.generate(request(account("responses")), Cancellation()) {})
