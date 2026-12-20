@@ -10,7 +10,7 @@
         <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
         </activity>
-        <activity android:name=".QuestionActivity" android:exported="false" android:theme="@android:style/Theme.Material.Light.Dialog.NoActionBar" android:excludeFromRecents="true" android:taskAffinity="org.blindpilot.android.question" />
+        <activity android:name=".QuestionActivity" android:exported="false" android:theme="@style/QuestionThemeLight" android:excludeFromRecents="true" android:taskAffinity="org.blindpilot.android.question" />
         <service android:name=".actions.DeviceAccessibilityService" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:label="@string/action_service_name">
             <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/device_accessibility_service" />

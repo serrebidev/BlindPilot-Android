@@ -5,4 +5,26 @@
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowActionModeOverlay">true</item>
     </style>
+
+    <style name="AppThemeDark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#174EA6</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+
+    <!-- QuestionActivity dialog themes. The manifest names the light one as
+         the default; QuestionActivity replaces it in code from the stored
+         theme preference before its dialog is built. -->
+    <style name="QuestionThemeLight" parent="android:style/Theme.Material.Light.Dialog.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#174EA6</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <style name="QuestionThemeDark" parent="android:style/Theme.Material.Dialog.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#174EA6</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
 </resources>

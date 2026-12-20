@@ -11,6 +11,8 @@ import org.json.JSONArray
 
 class QuestionActivity:Activity() {
     override fun onCreate(savedInstanceState:Bundle?) {
+        // The dialog variant must be set before the dialog below is built.
+        AppTheme.apply(this,dialog=true)
         super.onCreate(savedInstanceState)
         val controller=ChatController.get(this)
         val question=controller.pending ?: run { finish();return }

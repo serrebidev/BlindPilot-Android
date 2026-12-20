@@ -70,6 +70,8 @@ class MainActivity : Activity() {
     private fun keepOpen(id: String) { if (id.isNotEmpty() && id !in openChats) openChats = openChats + id }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // The theme must be set before the content view is built.
+        AppTheme.apply(this)
         super.onCreate(savedInstanceState)
         controller = ChatController.get(this)
         setContentView(layout())
@@ -1138,12 +1140,18 @@ class MainActivity : Activity() {
         val workingValues = listOf("0", "2000", "5000")
         val workingSound = spinner(listOf("Off", "Every 2 seconds", "Every 5 seconds"),
             listOf("Off", "Every 2 seconds", "Every 5 seconds")[workingValues.indexOf(prefs.getString(ChatController.PREF_WORKING_SOUND, "0")).coerceAtLeast(0)])
-        form("Preferences", boxes + labeled("Working sound", workingSound)) {
+        val themeBefore = AppTheme.preference(prefs)
+        val theme = spinner(AppTheme.LABELS, AppTheme.LABELS[AppTheme.VALUES.indexOf(themeBefore)])
+        form("Preferences", boxes + labeled("Working sound", workingSound) + labeled("Theme", theme)) {
+            val themeAfter = AppTheme.VALUES[theme.selectedItemPosition]
             prefs.edit().apply {
                 options.forEachIndexed { i, (key, _) -> putBoolean(key, boxes[i].isChecked) }
                 putString(ChatController.PREF_WORKING_SOUND, workingValues[workingSound.selectedItemPosition])
+                putString(ChatController.PREF_THEME, themeAfter)
             }.apply()
             say("Preferences saved")
+            // Posted so the form dialog dismisses first; the new theme applies as the screen is rebuilt.
+            if (themeAfter != themeBefore) theme.post { recreate() }
             null
         }
     }
