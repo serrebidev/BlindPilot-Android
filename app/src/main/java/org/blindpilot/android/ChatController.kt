@@ -18,6 +18,8 @@ import org.blindpilot.android.backends.CloudBackend
 import org.blindpilot.android.backends.HermesBackend
 import org.blindpilot.android.backends.ChatGptAuth
 import org.blindpilot.android.core.*
+import org.blindpilot.android.data.AutoArchiveMode
+import org.blindpilot.android.data.AutoArchiver
 import org.blindpilot.android.data.Store
 import org.blindpilot.android.local.LocalBackend
 import java.util.concurrent.ConcurrentHashMap
@@ -76,11 +78,26 @@ class ChatController private constructor(private val context:Context) {
     val auth by lazy { ChatGptAuth(context,onCredentials={ account -> store.saveAccount(account) }) }
     init {
         store.recoverInterrupted()
+        autoArchiveConversations()
         if(store.profiles().isEmpty()) store.saveProfile(Profile())
         diagnostics.record("Started BlindPilot "+(runCatching { context.packageManager.getPackageInfo(context.packageName,0).versionName }.getOrNull() ?: "unknown"))
         listen { working.update(busy) }
         var lastLoggedStatus=status
         listen { val current=status; if(current!=lastLoggedStatus) { lastLoggedStatus=current; diagnostics.record(current) } }
+    }
+    /**
+     * One auto-archive pass, at startup only. Applies the rule chosen in Preferences (off by
+     * default), skipping conversations that are open (the open_chats list MainActivity keeps in
+     * these same preferences), currently running, or pinned. Archiving is reversible and this
+     * never deletes a conversation.
+     */
+    private fun autoArchiveConversations() {
+        val mode = runCatching { AutoArchiveMode.valueOf(preferences.getString(PREF_AUTO_ARCHIVE_MODE, AutoArchiveMode.OFF.name) ?: AutoArchiveMode.OFF.name) }.getOrDefault(AutoArchiveMode.OFF)
+        if (mode == AutoArchiveMode.OFF) return
+        val value = preferences.getInt(PREF_AUTO_ARCHIVE_VALUE, 30)
+        val open = preferences.getString("open_chats", "").orEmpty().split(',').filter { it.isNotEmpty() }.toSet()
+        val exempt = open + runningChats() + listOfNotNull(viewing.takeIf { it.isNotEmpty() })
+        AutoArchiver.select(store.conversations(), mode, value, exempt, System.currentTimeMillis()).forEach { store.setArchived(it.id, true) }
     }
     fun listen(listener:()->Unit) { listeners.add(listener) }
     fun unlisten(listener:()->Unit) { listeners.remove(listener) }
@@ -194,6 +211,8 @@ class ChatController private constructor(private val context:Context) {
         const val PREF_NOTIFY="notify_done"
         const val PREF_CHECK_UPDATES="check_updates"
         const val PREF_WORKING_SOUND="working_sound"
+        const val PREF_AUTO_ARCHIVE_MODE="auto_archive_mode"
+        const val PREF_AUTO_ARCHIVE_VALUE="auto_archive_value"
         const val EXTRA_CONVERSATION="conversation"
         /** Task key for work outside a chat: downloads, sign-in, compacting, asides. */
         const val OPERATION="\u0000operation"

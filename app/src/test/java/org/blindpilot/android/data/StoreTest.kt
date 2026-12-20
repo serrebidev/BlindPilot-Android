@@ -139,17 +139,133 @@ class StoreTest {
             db.version = 3
         }
         val store = Store(context, MemorySecrets())
-        assertEquals(4, store.readableDatabase.version)
+        // The v3 database now upgrades through v4 (pinned) all the way to v5 (archived).
+        assertEquals(5, store.readableDatabase.version)
         val columns = store.readableDatabase.rawQuery("PRAGMA table_info(conversations)", null).use { c ->
             buildList { while (c.moveToNext()) add(c.getString(1)) }
         }
         assertTrue("pinned" in columns)
+        assertTrue("archived" in columns)
         assertEquals(listOf("newer", "older"), store.conversations().map { it.id })
         assertTrue(store.conversations().none { it.pinned })
         assertEquals("kept draft", store.conversation("newer")!!.draft)
         store.setPinned("older", true)
         assertTrue(store.conversation("older")!!.pinned)
         assertEquals(listOf("older", "newer"), store.conversations().map { it.id })
+        store.close()
+    }
+    @Test fun versionFourDatabaseUpgradesToVersionFiveWithArchivedColumn() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.deleteDatabase("blindpilot.db")
+        context.openOrCreateDatabase("blindpilot.db", Context.MODE_PRIVATE, null).use { db ->
+            db.execSQL("CREATE TABLE accounts(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE profiles(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE conversations(id TEXT PRIMARY KEY,title TEXT NOT NULL,account_id TEXT NOT NULL,profile_id TEXT NOT NULL,updated INTEGER NOT NULL,draft TEXT NOT NULL DEFAULT '',pinned INTEGER NOT NULL DEFAULT 0)")
+            db.execSQL("CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,attachments TEXT NOT NULL,state TEXT NOT NULL)")
+            db.execSQL("CREATE INDEX messages_conversation ON messages(conversation_id,id)")
+            db.execSQL("CREATE TABLE prompts(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0)")
+            db.execSQL("CREATE TABLE conversation_groups(conversation_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(conversation_id, name))")
+            db.execSQL("CREATE INDEX conversation_groups_name ON conversation_groups(name)")
+            db.execSQL("INSERT INTO conversations VALUES('older','Older','a','p',100,'',0)")
+            db.execSQL("INSERT INTO conversations VALUES('newer','Newer','a','p',200,'kept draft',1)")
+            db.version = 4
+        }
+        val store = Store(context, MemorySecrets())
+        assertEquals(5, store.readableDatabase.version)
+        val columns = store.readableDatabase.rawQuery("PRAGMA table_info(conversations)", null).use { c ->
+            buildList { while (c.moveToNext()) add(c.getString(1)) }
+        }
+        assertTrue("archived" in columns)
+        assertTrue(store.conversations().none { it.archived })
+        assertTrue(store.archivedConversations().isEmpty())
+        // Existing rows survive unarchived, pinned first as before.
+        assertEquals(listOf("newer", "older"), store.conversations().map { it.id })
+        assertEquals("kept draft", store.conversation("newer")!!.draft)
+        store.setArchived("older", true)
+        assertTrue(store.conversation("older")!!.archived)
+        assertEquals(listOf("newer"), store.conversations().map { it.id })
+        assertEquals(listOf("older"), store.archivedConversations().map { it.id })
+        store.close()
+    }
+    @Test fun archivedConversationsLeaveTheMainListAndRestoreReturnsThem() {
+        val store = store()
+        val first = store.newConversation("First", "a", "p")
+        val second = store.newConversation("Second", "a", "p")
+        val third = store.newConversation("Third", "a", "p")
+        store.addMessage(first, ChatMessage("user", "needle one"))
+        store.addMessage(second, ChatMessage("user", "needle two"))
+        store.writableDatabase.update("conversations", ContentValues().apply { put("updated", 100L) }, "id=?", arrayOf(first))
+        store.writableDatabase.update("conversations", ContentValues().apply { put("updated", 300L) }, "id=?", arrayOf(second))
+        store.writableDatabase.update("conversations", ContentValues().apply { put("updated", 200L) }, "id=?", arrayOf(third))
+        store.setArchived(first, true)
+        store.setArchived(second, true)
+        // Main list and its search exclude archived conversations, by title and by message text.
+        assertEquals(listOf(third), store.conversations().map { it.id })
+        assertTrue(store.conversations("First").isEmpty())
+        assertTrue(store.conversations("needle").isEmpty())
+        // The archived list is where they are found, newest first, by title and by message text.
+        assertEquals(listOf(second, first), store.archivedConversations().map { it.id })
+        assertEquals(listOf(first), store.archivedConversations("First").map { it.id })
+        assertEquals(listOf(second, first), store.archivedConversations("needle").map { it.id })
+        assertTrue(store.archivedConversations().all { it.archived })
+        // Archiving changed neither the updated time nor the messages, and lookup by id still works.
+        assertEquals(100L, store.conversation(first)!!.updated)
+        assertEquals(listOf("needle one"), store.messages(first).map { it.content })
+        // Restore returns the conversation to the main list in its old position.
+        store.setArchived(first, false)
+        assertFalse(store.conversation(first)!!.archived)
+        assertEquals(listOf(third, first), store.conversations().map { it.id })
+        assertEquals(listOf(second), store.archivedConversations().map { it.id })
+        store.close()
+    }
+    @Test fun autoArchiveRuleHonoursModeAndExemptsOpenRunningAndPinned() {
+        val store = store()
+        val now = 100L * 24 * 60 * 60 * 1000
+        val day = 24L * 60 * 60 * 1000
+        fun aged(title: String, updated: Long, pinned: Boolean = false): String {
+            val id = store.newConversation(title, "a", "p")
+            store.writableDatabase.update("conversations", ContentValues().apply { put("updated", updated) }, "id=?", arrayOf(id))
+            if (pinned) store.setPinned(id, true)
+            return id
+        }
+        val stale = aged("Stale", now - 90 * day)
+        val fresh = aged("Fresh", now - day)
+        val stalePinned = aged("Stale pinned", now - 90 * day, pinned = true)
+        val staleOpen = aged("Stale open", now - 90 * day)
+        val staleRunning = aged("Stale running", now - 90 * day)
+        val exempt = setOf(staleOpen, staleRunning)
+        val all = store.conversations()
+        // Off by default: nothing is picked, however old everything is.
+        assertTrue(AutoArchiver.select(all, AutoArchiveMode.OFF, 30, exempt, now).isEmpty())
+        assertTrue(AutoArchiver.select(all, AutoArchiveMode.DAYS, 0, exempt, now).isEmpty())
+        // Days rule: only the stale conversation that is neither pinned nor open nor running.
+        assertEquals(listOf(stale), AutoArchiver.select(all, AutoArchiveMode.DAYS, 30, exempt, now).map { it.id })
+        // Applying the pass archives only that one, and deletes nothing.
+        AutoArchiver.select(all, AutoArchiveMode.DAYS, 30, exempt, now).forEach { store.setArchived(it.id, true) }
+        assertEquals(listOf(stale), store.archivedConversations().map { it.id })
+        assertEquals(setOf(fresh, stalePinned, staleOpen, staleRunning), store.conversations().map { it.id }.toSet())
+        store.close()
+    }
+    @Test fun autoArchiveMaxRuleArchivesOldestAndPinnedStillCountsTowardTheCap() {
+        val store = store()
+        fun aged(title: String, updated: Long, pinned: Boolean = false): String {
+            val id = store.newConversation(title, "a", "p")
+            store.writableDatabase.update("conversations", ContentValues().apply { put("updated", updated) }, "id=?", arrayOf(id))
+            if (pinned) store.setPinned(id, true)
+            return id
+        }
+        val newest = aged("Newest", 300L)
+        val middle = aged("Middle", 200L)
+        val oldest = aged("Oldest", 100L)
+        // Keep at most 2 of 3: only the oldest goes.
+        assertEquals(listOf(oldest), AutoArchiver.select(store.conversations(), AutoArchiveMode.MAX, 2, emptySet(), 400L).map { it.id })
+        // A pinned conversation is never picked, but it occupies one of the 2 slots, so with it
+        // present only one of the other two may stay and the older of them goes too.
+        val pinned = aged("Pinned", 400L, pinned = true)
+        val picked = AutoArchiver.select(store.conversations(), AutoArchiveMode.MAX, 2, emptySet(), 500L).map { it.id }
+        assertEquals(listOf(middle, oldest), picked)
+        assertFalse(pinned in picked)
+        assertFalse(newest in picked)
         store.close()
     }
     @Test fun updatePromptRenamesAndEditsBody() {

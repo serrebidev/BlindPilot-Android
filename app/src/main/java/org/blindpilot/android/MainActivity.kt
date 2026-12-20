@@ -28,6 +28,7 @@ import org.blindpilot.android.backends.ProviderCatalog
 import org.blindpilot.android.core.*
 import org.blindpilot.android.backends.UsageReport
 import android.media.ToneGenerator
+import org.blindpilot.android.data.AutoArchiveMode
 import org.blindpilot.android.data.Conversation
 import org.blindpilot.android.data.MessageRow
 import org.blindpilot.android.local.ModelCatalog
@@ -563,6 +564,7 @@ class MainActivity : Activity() {
         fun actions(chosen: Conversation) = listOf<Pair<String, () -> Unit>>(
             "Open" to { openConversation(chosen.id) },
             (if (chosen.pinned) "Unpin" else "Pin") to { store.setPinned(chosen.id, !chosen.pinned); showConversations() },
+            "Archive" to { archiveConversation(chosen) },
             "Rename" to { textPrompt("Conversation title", chosen.title) { store.rename(chosen.id, it) } },
             "Groups" to { editConversationGroups(chosen) },
             "Export" to { export(chosen.id) },
@@ -585,6 +587,30 @@ class MainActivity : Activity() {
                     showConversations()
                 }
             }) { openConversation(visible[it].id) }
+    }
+
+    /** Archives [chosen] and says so, with how many conversations are left in the main list. */
+    private fun archiveConversation(chosen: Conversation) {
+        store.setArchived(chosen.id, true)
+        if (chosen.id == conversationId) newChat()
+        refresh()
+        say("Archived ${chosen.title}, ${store.conversations().size} conversations left")
+    }
+
+    private fun showArchivedConversations() {
+        val archived = store.archivedConversations()
+        if (archived.isEmpty()) return say("No archived conversations.")
+        fun restore(chosen: Conversation) {
+            store.setArchived(chosen.id, false)
+            refresh()
+            say("Restored ${chosen.title}, ${store.archivedConversations().size} archived conversations left")
+        }
+        val labels = archived.map { chat -> chat.title + ", archived" + (if (chat.pinned) ", pinned" else "") }
+        searchList("Archived conversations", labels,
+            actions = { i -> listOf<Pair<String, () -> Unit>>(
+                "Restore" to { restore(archived[i]) },
+                "Delete" to { confirm("Delete ${archived[i].title}? This cannot be undone.") { store.deleteConversation(archived[i].id); refresh(); say("Conversation deleted") } },
+            ) }) { restore(archived[it]) }
     }
 
     private fun editConversationGroups(chat: Conversation) {
@@ -690,6 +716,7 @@ class MainActivity : Activity() {
     private fun showMenu() {
         val entries = listOf<Pair<String, () -> Unit>>(
             "Open chats" to ::showOpenChats, "Next chat" to { cycleChat(1) }, "Previous chat" to { cycleChat(-1) }, "Close chat" to ::closeChat,
+            "Archived conversations" to ::showArchivedConversations,
             "Accounts" to ::showAccounts, "Profiles" to ::showProfiles, "On-device models" to ::showLocalModels,
             "Hermes sessions" to ::showHermesSessions, "Hermes commands" to ::showHermesCommands,
             "Rename conversation" to { conversation()?.let { c -> textPrompt("Conversation title", c.title) { store.rename(c.id, it) } } ?: say("Open a conversation first.") },
@@ -1140,10 +1167,21 @@ class MainActivity : Activity() {
         val workingValues = listOf("0", "2000", "5000")
         val workingSound = spinner(listOf("Off", "Every 2 seconds", "Every 5 seconds"),
             listOf("Off", "Every 2 seconds", "Every 5 seconds")[workingValues.indexOf(prefs.getString(ChatController.PREF_WORKING_SOUND, "0")).coerceAtLeast(0)])
-        form("Preferences", boxes + labeled("Working sound", workingSound)) {
+        val archiveModes = listOf(AutoArchiveMode.OFF, AutoArchiveMode.DAYS, AutoArchiveMode.MAX)
+        val archiveLabels = listOf("Off", "Archive after N days", "Keep at most N conversations")
+        val currentArchiveMode = runCatching { AutoArchiveMode.valueOf(prefs.getString(ChatController.PREF_AUTO_ARCHIVE_MODE, AutoArchiveMode.OFF.name) ?: AutoArchiveMode.OFF.name) }.getOrDefault(AutoArchiveMode.OFF)
+        val archiveMode = spinner(archiveLabels, archiveLabels[archiveModes.indexOf(currentArchiveMode)])
+        val archiveValue = input(prefs.getInt(ChatController.PREF_AUTO_ARCHIVE_VALUE, 30).toString(), InputType.TYPE_CLASS_NUMBER)
+        form("Preferences", boxes + labeled("Working sound", workingSound) + labeled("Auto-archive", archiveMode) +
+            labeled("Auto-archive number: days for Archive after N days, conversations to keep for Keep at most N conversations", archiveValue)) {
+            val mode = archiveModes[archiveMode.selectedItemPosition]
+            val number = archiveValue.text.toString().toIntOrNull()
+            if (mode != AutoArchiveMode.OFF && (number == null || number < 1)) return@form "Enter an auto-archive number of at least 1, or choose Off for auto-archive."
             prefs.edit().apply {
                 options.forEachIndexed { i, (key, _) -> putBoolean(key, boxes[i].isChecked) }
                 putString(ChatController.PREF_WORKING_SOUND, workingValues[workingSound.selectedItemPosition])
+                putString(ChatController.PREF_AUTO_ARCHIVE_MODE, mode.name)
+                putInt(ChatController.PREF_AUTO_ARCHIVE_VALUE, number ?: 30)
             }.apply()
             say("Preferences saved")
             null
