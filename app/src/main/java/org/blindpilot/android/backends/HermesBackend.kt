@@ -357,6 +357,9 @@ class HermesBackend(
                         "interrupted", "cancelled" -> throw IOException("Hermes stopped before finishing the answer.")
                         "error", "failed" -> throw IOException(safe(firstText(payload, "error", "text").ifBlank { "Hermes turn failed." }))
                     }
+                    // The gateway frames this app handles carry no usage field; forward one only
+                    // if a gateway ever sends it, and never invent numbers when it does not.
+                    parseTurnUsage(payload.optJSONObject("usage") ?: params.optJSONObject("usage"))?.let { onEvent(GenerationEvent(usage = it)) }
                     finalAnswer = payload.optString("text").takeIf(String::isNotBlank)
                     complete = true
                 }

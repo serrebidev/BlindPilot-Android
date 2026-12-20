@@ -148,11 +148,18 @@ class CloudBackend(
         val sources = linkedSetOf<String>()
         val pendingTools = linkedSetOf<String>()
         var finished = false
+        // Usage reported for this turn, merged across events: some providers split it (Anthropic
+        // sends input at message_start and the final output count at message_delta), and a chat
+        // stream's usage arrives on a final chunk that carries no choices. Emitted once, at the end.
+        var turnUsage: TurnUsage? = null
+        fun recordUsage(usage: JSONObject?) { turnUsage = turnUsage.mergedWith(parseTurnUsage(usage)) }
         fun emit(event: GenerationEvent) { cancellation.check(); answer.append(event.text); onEvent(event) }
         fun absorb(data: JSONObject, stream: Boolean) {
             if (data.has("error") && !data.isNull("error")) throw failure(data.toString(), null, account)
             when (mode) {
                 "responses" -> {
+                    if (!stream) recordUsage(data.optJSONObject("usage"))
+                    else if (data.optString("type") == "response.completed") recordUsage(data.optJSONObject("response")?.optJSONObject("usage"))
                     when (data.optString("type")) {
                         "response.output_text.delta" -> emit(GenerationEvent(text = data.optString("delta")))
                         "response.reasoning_summary_text.delta", "response.reasoning_text.delta" -> emit(GenerationEvent(reasoning = data.optString("delta")))
@@ -181,15 +188,23 @@ class CloudBackend(
                     }
                 }
                 "messages" -> {
+                    if (!stream) recordUsage(data.optJSONObject("usage"))
                     when (data.optString("type")) {
+                        "message_start" -> recordUsage(data.optJSONObject("message")?.optJSONObject("usage"))
                         "content_block_delta" -> data.optJSONObject("delta")?.let { delta -> emit(GenerationEvent(text = delta.optString("text"), reasoning = delta.optString("thinking"))) }
-                        "message_delta" -> if (data.optJSONObject("delta")?.optString("stop_reason") == "max_tokens") emit(GenerationEvent(status = "Response reached the output token limit."))
+                        "message_delta" -> {
+                            // Anthropic's message_delta usage holds the turn's cumulative output count.
+                            recordUsage(data.optJSONObject("usage"))
+                            if (data.optJSONObject("delta")?.optString("stop_reason") == "max_tokens") emit(GenerationEvent(status = "Response reached the output token limit."))
+                        }
                         "message_stop" -> finished = true
                         "error" -> throw failure(data.toString(), null, account)
                     }
                     if (!stream) { emit(GenerationEvent(text = contentText(data.optJSONArray("content")))); finished = true }
                 }
                 else -> {
+                    // Before the choices check: a streamed usage chunk has an empty choices array.
+                    recordUsage(data.optJSONObject("usage"))
                     val choice = data.optJSONArray("choices")?.optJSONObject(0) ?: return
                     if (choice.has("error")) throw failure(choice.toString(), null, account)
                     val finish = choice.optString("finish_reason")
@@ -243,6 +258,8 @@ class CloudBackend(
         }
         cancellation.check()
         if (!finished) throw IOException("The answer stopped before it was complete. The partial response may be incomplete.")
+        // The turn used what it used even when it returned no text, so report usage before that check.
+        turnUsage?.let { emit(GenerationEvent(usage = it)) }
         if (answer.isBlank()) throw IOException(if (pendingTools.isEmpty()) "The provider completed without returning text." else "The model requested ${pendingTools.joinToString()}, but returned no text. This chat does not execute client tools.")
         if (sources.isNotEmpty()) emit(GenerationEvent(text = "\n\nSources:\n" + sources.joinToString("\n")))
         return answer.toString()
@@ -266,6 +283,8 @@ class CloudBackend(
         }
         val model = account.model.removePrefix(if (account.provider == "command_code") "command-code/" else if (account.provider == "opencode_go") "opencode-go/" else "")
         body.put("model", model).put("stream", streaming)
+        // Ask for the final streamed chunk's usage object; providers that ignore the field report none.
+        if (streaming && mode == "chat_completions") body.put("stream_options", JSONObject().put("include_usage", true))
         if (mode == "responses") body.put("input", wire).put("store", false) else body.put("messages", wire)
         if (mode == "messages" && system.isNotBlank()) body.put("system", system)
         if (account.provider != "chatgpt") {

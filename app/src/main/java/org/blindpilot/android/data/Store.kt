@@ -61,6 +61,7 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
         db.execSQL("CREATE INDEX messages_conversation ON messages(conversation_id,id)")
         db.execSQL("CREATE TABLE prompts(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0)")
         createConversationGroups(db)
+        createConversationUsage(db)
     }
     // Runs inside SQLiteOpenHelper's transaction, so a failed step leaves version 1 intact.
     override fun onUpgrade(db:SQLiteDatabase,oldVersion:Int,newVersion:Int) {
@@ -70,6 +71,44 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
             db.execSQL("UPDATE prompts SET position=(SELECT COUNT(*) FROM prompts p WHERE p.title<prompts.title OR (p.title=prompts.title AND p.rowid<prompts.rowid))")
         }
         if (oldVersion < 3) createConversationGroups(db)
+        createConversationUsage(db)
+    }
+    /**
+     * Per-conversation usage totals. Deliberately not a schema version bump: this slice shares
+     * the v3 database with sibling slices that own v4 and v5, so the table is created with
+     * IF NOT EXISTS here and lazily on first use ([ensureConversationUsage]).
+     * Token and cost columns stay NULL until a turn reports them; NULL means not reported.
+     */
+    private fun createConversationUsage(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS conversation_usage(conversation_id TEXT PRIMARY KEY,prompt_tokens INTEGER,completion_tokens INTEGER,total_tokens INTEGER,cost REAL,turns INTEGER NOT NULL DEFAULT 0,cost_turns INTEGER NOT NULL DEFAULT 0)")
+    }
+    private fun ensureConversationUsage(db: SQLiteDatabase) = createConversationUsage(db)
+    /** Adds one turn's reported usage to the conversation's totals. Unreported fields add nothing. */
+    fun addUsage(conversationId:String,usage:TurnUsage) {
+        val db=writableDatabase; ensureConversationUsage(db)
+        val updated=(usageFor(conversationId,db) ?: ConversationUsage()).plus(usage)
+        db.insertWithOnConflict("conversation_usage",null,ContentValues().apply {
+            put("conversation_id",conversationId)
+            updated.promptTokens?.let { put("prompt_tokens",it) } ?: putNull("prompt_tokens")
+            updated.completionTokens?.let { put("completion_tokens",it) } ?: putNull("completion_tokens")
+            updated.totalTokens?.let { put("total_tokens",it) } ?: putNull("total_tokens")
+            updated.cost?.let { put("cost",it) } ?: putNull("cost")
+            put("turns",updated.turns); put("cost_turns",updated.costTurns)
+        },SQLiteDatabase.CONFLICT_REPLACE)
+    }
+    /** The conversation's accumulated usage, or null when no turn reported any. */
+    fun usageFor(conversationId:String):ConversationUsage? = usageFor(conversationId,writableDatabase)
+    private fun usageFor(conversationId:String,db:SQLiteDatabase):ConversationUsage? {
+        ensureConversationUsage(db)
+        return db.rawQuery("SELECT prompt_tokens,completion_tokens,total_tokens,cost,turns,cost_turns FROM conversation_usage WHERE conversation_id=?",arrayOf(conversationId)).use { c ->
+            if(!c.moveToFirst() || c.getInt(4)==0) null
+            else ConversationUsage(
+                if(c.isNull(0)) null else c.getLong(0),
+                if(c.isNull(1)) null else c.getLong(1),
+                if(c.isNull(2)) null else c.getLong(2),
+                if(c.isNull(3)) null else c.getDouble(3),
+                c.getInt(4), c.getInt(5))
+        }
     }
     private fun createConversationGroups(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE conversation_groups(conversation_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(conversation_id, name))")
@@ -146,6 +185,8 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
         val db=writableDatabase; db.beginTransaction()
         try {
             db.delete("conversation_groups", "conversation_id=?", arrayOf(id))
+            ensureConversationUsage(db)
+            db.delete("conversation_usage", "conversation_id=?", arrayOf(id))
             db.delete("messages", "conversation_id=?", arrayOf(id))
             db.delete("conversations", "id=?", arrayOf(id))
             db.setTransactionSuccessful()
