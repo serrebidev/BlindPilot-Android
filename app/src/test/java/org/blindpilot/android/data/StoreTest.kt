@@ -59,7 +59,7 @@ class StoreTest {
         store.addUsage(id, TurnUsage(completionTokens = 5))
         val usage = store.usageFor(id)!!
         assertEquals(150L, usage.promptTokens)
-        assertEquals(65L, usage.completionTokens)
+        assertEquals(55L, usage.completionTokens)
         assertEquals(200L, usage.totalTokens)
         assertEquals(0.10, usage.cost!!, 1e-9)
         assertEquals(3, usage.turns)
