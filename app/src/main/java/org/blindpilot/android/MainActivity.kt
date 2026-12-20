@@ -562,6 +562,7 @@ class MainActivity : Activity() {
         }
         fun actions(chosen: Conversation) = listOf<Pair<String, () -> Unit>>(
             "Open" to { openConversation(chosen.id) },
+            (if (chosen.pinned) "Unpin" else "Pin") to { store.setPinned(chosen.id, !chosen.pinned); showConversations() },
             "Rename" to { textPrompt("Conversation title", chosen.title) { store.rename(chosen.id, it) } },
             "Groups" to { editConversationGroups(chosen) },
             "Export" to { export(chosen.id) },
@@ -571,7 +572,8 @@ class MainActivity : Activity() {
         val labels = visible.map { chat ->
             val memberOf = memberships[chat.id].orEmpty()
             chat.title + (if (controller.running(chat.id)) ", working" else "") +
-                (if (memberOf.isEmpty()) "" else ", groups: ${memberOf.joinToString()}")
+                (if (memberOf.isEmpty()) "" else ", groups: ${memberOf.joinToString()}") +
+                (if (chat.pinned) ", pinned" else "")
         }
         searchList("Conversations", labels, "New chat" to ::newChat,
             "Search messages" to { textPrompt("Search messages", "") { query -> searchMessages(query) } },

@@ -49,14 +49,14 @@ class KeystoreSecrets(context: Context) : Secrets {
 }
 
 data class MessageRow(val id:Long,val message:ChatMessage,val state:String)
-data class Conversation(val id:String,val title:String,val accountId:String,val profileId:String,val updated:Long,val draft:String)
+data class Conversation(val id:String,val title:String,val accountId:String,val profileId:String,val updated:Long,val draft:String,val pinned:Boolean=false)
 
-class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(context)) : SQLiteOpenHelper(context,"blindpilot.db",null,3) {
+class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(context)) : SQLiteOpenHelper(context,"blindpilot.db",null,4) {
     private val files = context.filesDir
     override fun onCreate(db:SQLiteDatabase) {
         db.execSQL("CREATE TABLE accounts(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
         db.execSQL("CREATE TABLE profiles(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
-        db.execSQL("CREATE TABLE conversations(id TEXT PRIMARY KEY,title TEXT NOT NULL,account_id TEXT NOT NULL,profile_id TEXT NOT NULL,updated INTEGER NOT NULL,draft TEXT NOT NULL DEFAULT '')")
+        db.execSQL("CREATE TABLE conversations(id TEXT PRIMARY KEY,title TEXT NOT NULL,account_id TEXT NOT NULL,profile_id TEXT NOT NULL,updated INTEGER NOT NULL,draft TEXT NOT NULL DEFAULT '',pinned INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,attachments TEXT NOT NULL,state TEXT NOT NULL)")
         db.execSQL("CREATE INDEX messages_conversation ON messages(conversation_id,id)")
         db.execSQL("CREATE TABLE prompts(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0)")
@@ -70,6 +70,10 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
             db.execSQL("UPDATE prompts SET position=(SELECT COUNT(*) FROM prompts p WHERE p.title<prompts.title OR (p.title=prompts.title AND p.rowid<prompts.rowid))")
         }
         if (oldVersion < 3) createConversationGroups(db)
+        if (oldVersion < 4) {
+            // Version 4: conversations can be pinned; existing ones start unpinned.
+            db.execSQL("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        }
     }
     private fun createConversationGroups(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE conversation_groups(conversation_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(conversation_id, name))")
@@ -103,7 +107,9 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
         writableDatabase.insertOrThrow("conversations",null,ContentValues().apply { put("id",id);put("title",title);put("account_id",accountId);put("profile_id",profileId);put("updated",System.currentTimeMillis()) })
         return id
     }
-    fun conversations(query:String=""):List<Conversation> = readableDatabase.rawQuery("SELECT id,title,account_id,profile_id,updated,draft FROM conversations WHERE title LIKE ? ESCAPE '\\' OR id IN (SELECT conversation_id FROM messages WHERE content LIKE ? ESCAPE '\\') ORDER BY updated DESC",arrayOf("%${escapeLike(query)}%","%${escapeLike(query)}%")).use { c -> buildList { while(c.moveToNext()) add(Conversation(c.getString(0),c.getString(1),c.getString(2),c.getString(3),c.getLong(4),c.getString(5))) } }
+    fun conversations(query:String=""):List<Conversation> = readableDatabase.rawQuery("SELECT id,title,account_id,profile_id,updated,draft,pinned FROM conversations WHERE title LIKE ? ESCAPE '\\' OR id IN (SELECT conversation_id FROM messages WHERE content LIKE ? ESCAPE '\\') ORDER BY pinned DESC, updated DESC",arrayOf("%${escapeLike(query)}%","%${escapeLike(query)}%")).use { c -> buildList { while(c.moveToNext()) add(Conversation(c.getString(0),c.getString(1),c.getString(2),c.getString(3),c.getLong(4),c.getString(5),c.getInt(6)!=0)) } }
+    /** Pins or unpins a conversation without changing its updated time, so pinning alone does not reorder unpinned history. */
+    fun setPinned(id:String,pinned:Boolean) { writableDatabase.update("conversations",ContentValues().apply { put("pinned",if(pinned) 1 else 0) },"id=?",arrayOf(id)) }
     fun conversation(id:String):Conversation? = conversations().firstOrNull { it.id==id }
     fun groupsByConversation(): Map<String, List<String>> = readableDatabase.rawQuery(
         "SELECT conversation_id,name FROM conversation_groups ORDER BY name COLLATE NOCASE", null

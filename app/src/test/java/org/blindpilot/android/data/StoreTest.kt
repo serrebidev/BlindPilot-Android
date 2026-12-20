@@ -1,5 +1,6 @@
 package org.blindpilot.android.data
 
+import android.content.ContentValues
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import org.blindpilot.android.core.*
@@ -90,11 +91,65 @@ class StoreTest {
         val store = Store(context, MemorySecrets())
         assertEquals(listOf("alpha" to "a", "mid" to "m", "zeta" to "z"), store.prompts())
         assertEquals("draft", store.conversation("c")!!.draft)
+        assertFalse(store.conversation("c")!!.pinned)
         assertTrue(store.groupsByConversation().isEmpty())
         store.addConversationGroup("c", "Kept group")
         assertEquals(mapOf("c" to listOf("Kept group")), store.groupsByConversation())
         store.savePrompt("new", "n")
         assertEquals("new", store.prompts().last().first)
+        store.close()
+    }
+    @Test fun pinnedConversationsSortFirstThenByUpdatedAndUnpinRestoresOrder() {
+        val store = store()
+        val first = store.newConversation("First", "a", "p")
+        val second = store.newConversation("Second", "a", "p")
+        store.writableDatabase.update("conversations", ContentValues().apply { put("updated", 100L) }, "id=?", arrayOf(first))
+        store.writableDatabase.update("conversations", ContentValues().apply { put("updated", 200L) }, "id=?", arrayOf(second))
+        assertEquals(listOf(second, first), store.conversations().map { it.id })
+        assertTrue(store.conversations().none { it.pinned })
+        store.setPinned(first, true)
+        assertTrue(store.conversation(first)!!.pinned)
+        assertFalse(store.conversation(second)!!.pinned)
+        assertEquals(listOf(first, second), store.conversations().map { it.id })
+        // Pinning does not change updated, so two pinned conversations keep newest-first order.
+        assertEquals(100L, store.conversation(first)!!.updated)
+        store.setPinned(second, true)
+        assertEquals(listOf(second, first), store.conversations().map { it.id })
+        store.setPinned(first, false)
+        assertFalse(store.conversation(first)!!.pinned)
+        assertEquals(listOf(second, first), store.conversations().map { it.id })
+        store.setPinned(second, false)
+        assertEquals(listOf(second, first), store.conversations().map { it.id })
+        store.close()
+    }
+    @Test fun versionThreeDatabaseUpgradesToVersionFourWithPinnedColumn() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.deleteDatabase("blindpilot.db")
+        context.openOrCreateDatabase("blindpilot.db", Context.MODE_PRIVATE, null).use { db ->
+            db.execSQL("CREATE TABLE accounts(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE profiles(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE conversations(id TEXT PRIMARY KEY,title TEXT NOT NULL,account_id TEXT NOT NULL,profile_id TEXT NOT NULL,updated INTEGER NOT NULL,draft TEXT NOT NULL DEFAULT '')")
+            db.execSQL("CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,attachments TEXT NOT NULL,state TEXT NOT NULL)")
+            db.execSQL("CREATE INDEX messages_conversation ON messages(conversation_id,id)")
+            db.execSQL("CREATE TABLE prompts(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0)")
+            db.execSQL("CREATE TABLE conversation_groups(conversation_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(conversation_id, name))")
+            db.execSQL("CREATE INDEX conversation_groups_name ON conversation_groups(name)")
+            db.execSQL("INSERT INTO conversations VALUES('older','Older','a','p',100,'')")
+            db.execSQL("INSERT INTO conversations VALUES('newer','Newer','a','p',200,'kept draft')")
+            db.version = 3
+        }
+        val store = Store(context, MemorySecrets())
+        assertEquals(4, store.readableDatabase.version)
+        val columns = store.readableDatabase.rawQuery("PRAGMA table_info(conversations)", null).use { c ->
+            buildList { while (c.moveToNext()) add(c.getString(1)) }
+        }
+        assertTrue("pinned" in columns)
+        assertEquals(listOf("newer", "older"), store.conversations().map { it.id })
+        assertTrue(store.conversations().none { it.pinned })
+        assertEquals("kept draft", store.conversation("newer")!!.draft)
+        store.setPinned("older", true)
+        assertTrue(store.conversation("older")!!.pinned)
+        assertEquals(listOf("older", "newer"), store.conversations().map { it.id })
         store.close()
     }
     @Test fun updatePromptRenamesAndEditsBody() {
