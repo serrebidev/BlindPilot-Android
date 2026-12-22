@@ -75,9 +75,17 @@ class ChatController private constructor(private val context:Context) {
     private val tones by lazy { runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION,70) }.getOrNull() }
     val diagnostics = Diagnostics(context.filesDir)
     private val workingTones by lazy { runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION,40) }.getOrNull() }
-    private val working = WorkingSound(main,{ runCatching { workingTones?.startTone(ToneGenerator.TONE_PROP_BEEP,60) } },{ preferences.getString(PREF_WORKING_SOUND,"0")?.toLongOrNull() ?: 0L })
-    /** Optional earcons for sent, answered and failed. Off unless chosen in Preferences. */
-    fun sound(tone:Int, chat:String = viewing) { if(preferences.getBoolean("sounds_$chat",preferences.getBoolean(PREF_SOUNDS,false))) tones?.startTone(tone,150) }
+    private val working = WorkingSound(main,{ sound("working") },{ preferences.getString(PREF_WORKING_SOUND,"0")?.toLongOrNull() ?: 0L })
+    fun sound(event:String, chat:String = viewing, preview:Int? = null) {
+        if (preview == null && event != "working" && !preferences.getBoolean("sounds_$chat",preferences.getBoolean(PREF_SOUNDS,false))) return
+        val pack = preferences.getInt("sound_pack", 0)
+        val index = preview ?: preferences.getInt("tone_${pack}_$event",defaultSounds[event] ?: 0)
+        val tone = tonesByIndex.getOrNull(index) ?: return
+        if (tone >= 0) runCatching {
+            if (event == "working") workingTones?.startTone(tone,60) else tones?.startTone(tone,150)
+        }
+    }
+    @Volatile var toolStatus = ""; private set
     /** Optional short vibration mirroring the sent and finished sound events. Off unless chosen in Preferences; independent of the sounds preference. */
     fun buzz() {
         if(!preferences.getBoolean(PREF_HAPTICS,false)) return
@@ -88,7 +96,7 @@ class ChatController private constructor(private val context:Context) {
         }
     }
     private fun finished(conversationId:String,ok:Boolean,text:String) {
-        sound(if(ok) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK,conversationId)
+        sound(if(ok) "complete" else "error",conversationId)
         buzz()
         if(foreground || !preferences.getBoolean(PREF_NOTIFY,true)) return
         val manager=context.getSystemService(NotificationManager::class.java)
@@ -190,7 +198,7 @@ class ChatController private constructor(private val context:Context) {
                     val t=thinking.getOrPut(conversationId) { Thinking(responseId) }
                     synchronized(t.text) { t.text.append(event.reasoning) }
                     // Said once when it starts; the words are on screen to read, not streamed aloud.
-                    if(started) chatStatus(conversationId,"Thinking")
+                    if(started) { sound("thinking",conversationId); chatStatus(conversationId,"Thinking") }
                 }
                 if(event.kind!=GenerationEventKind.STATUS && event.toolName.isNotBlank()) {
                     // One row per tool or subagent; a completion event closes its still-running row.
@@ -203,7 +211,13 @@ class ChatController private constructor(private val context:Context) {
                         else a.rows+=ToolActivity(event.toolName,event.toolSummary,subagent,if(event.toolDone) ActivityState.DONE else ActivityState.RUNNING)
                     }
                 }
-                if(event.status.isNotEmpty()) chatStatus(conversationId,event.status)
+                if(event.status.isNotEmpty()) {
+                    if(event.toolName.isNotBlank() && conversationId == viewing) {
+                        toolStatus = event.status
+                        if (!event.toolDone) sound("tool",conversationId)
+                    }
+                    chatStatus(conversationId,event.status)
+                }
                 if(System.currentTimeMillis()-savedAt>750) { store.updateMessage(responseId,text.toString(),"streaming");savedAt=System.currentTimeMillis();changed() }
             }
             val result=if(deviceActions) {
@@ -218,7 +232,7 @@ class ChatController private constructor(private val context:Context) {
             val message=if(stopped) "Stopped. Completed actions are not undone." else "Error: ${safeError(e)}"
             store.updateMessage(responseId,if(text.isEmpty()) message else "$text\n\n$message",if(stopped) "interrupted" else "error")
             done(conversationId,if(stopped) "Stopped" else message)
-            if(!stopped) finished(conversationId,false,message)
+            if(!stopped) finished(conversationId,false,message) else sound("stop",conversationId)
         } finally {
             // Nothing is still running once the turn ends, however it ended.
             activities[conversationId]?.let { a -> synchronized(a.rows) { for(i in a.rows.indices) if(a.rows[i].state==ActivityState.RUNNING) a.rows[i]=a.rows[i].copy(state=ActivityState.DONE) } }
@@ -233,7 +247,7 @@ class ChatController private constructor(private val context:Context) {
     fun ask(text:String,choices:List<String>,secret:Boolean,cancel:Cancellation,multiSelect:Boolean=false):String? {
         cancel.check()
         val question=PendingQuestion(text,choices,secret,multiSelect)
-        pending=question;status="Your answer is needed";changed()
+        sound("question");pending=question;status="Your answer is needed";changed()
         main.post {
             val intent=Intent(context,QuestionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
             try { (DeviceAccessibilityService.current ?: context).startActivity(intent) } catch(_:Exception) { status="Open BlindPilot to answer the pending question";changed() }

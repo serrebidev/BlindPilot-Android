@@ -29,7 +29,6 @@ import org.blindpilot.android.backends.HermesBackend
 import org.blindpilot.android.backends.ProviderCatalog
 import org.blindpilot.android.core.*
 import org.blindpilot.android.backends.UsageReport
-import android.media.ToneGenerator
 import org.blindpilot.android.data.AutoArchiveMode
 import org.blindpilot.android.data.Conversation
 import org.blindpilot.android.data.MessageRow
@@ -47,6 +46,8 @@ class MainActivity : Activity() {
     private val models by lazy { ModelManager(this) }
     private val catalog by lazy { ModelCatalog() }
     private lateinit var heading: TextView
+    private val feedback by lazy { Feedback(statusView) }
+    private var previousStatus = ""
     private lateinit var statusView: TextView
     private lateinit var accountButton: Button
     private lateinit var profileButton: Button
@@ -94,6 +95,7 @@ class MainActivity : Activity() {
     override fun onResume() { super.onResume(); controller.foreground = true; controller.listen(listener); reloadAccounts(); refresh() }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); openFromIntent(intent) }
     override fun onPause() {
+        feedback.reset()
         controller.unlisten(listener)
         controller.foreground = false
         if (conversationId.isNotEmpty()) store.setDraft(conversationId, composer.text.toString())
@@ -202,6 +204,13 @@ class MainActivity : Activity() {
         modelButton.text = "Model: ${account?.let { modelName(it) }?.ifBlank { null } ?: "not chosen"}"
         profileButton.text = "Profile: ${currentProfile().name}"
         controller.viewing = conversationId
+        feedback.select(conversationId)
+        val status = controller.status
+        if (previousStatus != status) {
+            previousStatus = status
+            if (statusEvent(status) in setOf("stop", "error")) feedback.reset()
+            feedback.status(status, if (status == controller.toolStatus) "tool" else statusEvent(status))
+        }
         val previousResponse = rows.lastOrNull()
         val latest = if (conversation == null) emptyList() else store.rows(conversation.id)
         val thinking = conversation?.let { controller.thinking(it.id) }
@@ -230,13 +239,17 @@ class MainActivity : Activity() {
                 adapter.notifyDataSetChanged()
             }
             val last = latest.lastOrNull()
-            if (last != null && last.id == previousResponse?.id && previousResponse.state == "streaming" &&
-                last.state == "complete" && last.message.role == "assistant" && controller.foreground &&
-                prefs.getBoolean("read_reply_$conversationId", prefs.getBoolean("read_replies", false))) {
-                statusView.post { if (controller.foreground && rows.lastOrNull()?.id == last.id) statusView.text = summary(last) }
+            if (last != null && last.message.role == "assistant" && controller.foreground) {
+                val finished = last.state == "complete" && (previousResponse?.state == "streaming" && previousResponse.id == last.id ||
+                    previousResponse?.message?.role == "user" && previousResponse.id < last.id && latest.getOrNull(latest.lastIndex - 1)?.id == previousResponse.id)
+                if (prefs.getBoolean("live_$conversationId", prefs.getBoolean("live", false))) {
+                    if (last.state == "streaming" || finished) feedback.stream(last.id, last.message.content, finished)
+
+                } else if (finished && prefs.getBoolean("read_reply_$conversationId", prefs.getBoolean("read_replies", false))) {
+                    feedback.speak(summary(last))
+                }
             }
         }
-        if (statusView.text.toString() != controller.status) statusView.text = controller.status
         attachmentsView.text = if (pending.isEmpty()) "No attachments" else "Attachments: " + pending.joinToString { it.name }
     }
 
@@ -286,13 +299,14 @@ class MainActivity : Activity() {
         val account = currentAccount() ?: return say("Add an account first: open Menu, then Accounts.")
         if (account.model.isBlank() && account.provider != "hermes") return say("Choose a model first with the Model button.")
         val profile = currentProfile()
+        feedback.reset()
         val sending = pending
         if (conversationId.isEmpty()) conversationId = store.newConversation(text.lineSequence().first().take(60).ifBlank { "Attachment" }, account.id, profile.id)
         keepOpen(conversationId)
         val history = store.rows(conversationId).filter { it.state == "complete" }.map { it.message }
         val request = ChatRequest(account, profile, history + ChatMessage("user", text, sending.toList()))
         try { controller.send(conversationId, request, deviceActions.isChecked) } catch (e: Exception) { return say(ChatController.safeError(e)) }
-        controller.sound(ToneGenerator.TONE_PROP_BEEP)
+        controller.sound("sent")
         // Confirms what dictation or a paste actually sent.
         if (pref(ChatController.PREF_READ_BACK)) say("Sent: " + text.ifBlank { sending.joinToString { it.name } }.take(300))
         sending.clear()
@@ -360,6 +374,7 @@ class MainActivity : Activity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (event.isCtrlPressed) when (keyCode) {
             KeyEvent.KEYCODE_ENTER -> { send(); return true }
+            KeyEvent.KEYCODE_SPACE -> { if (event.repeatCount == 0) { if (controller.running(conversationId)) stop() else send() }; return true }
             KeyEvent.KEYCODE_N, KeyEvent.KEYCODE_T -> { newChat(); return true }
             KeyEvent.KEYCODE_W -> { closeChat(); return true }
             KeyEvent.KEYCODE_L -> { showConversations(); return true }
@@ -568,9 +583,12 @@ class MainActivity : Activity() {
     private fun responseSpeech() {
         val id = conversationId
         if (id.isEmpty()) return say("Open a conversation first.")
-        pick("Read completed response previews", listOf("Use Preferences", "On", "Off")) { choice ->
-            val key = "read_reply_$id"
-            prefs.edit().apply { if (choice == 0) remove(key) else putBoolean(key, choice == 1) }.apply()
+        pick("Response speech", listOf("Use Preferences", "Completed preview", "Off", "Read live")) { choice ->
+            prefs.edit().apply {
+                if (choice == 0) { remove("read_reply_$id"); remove("live_$id") }
+                else { putBoolean("read_reply_$id", choice == 1); putBoolean("live_$id", choice == 3) }
+            }.apply()
+            feedback.reset()
             say("Response speech updated for this conversation.")
         }
     }
@@ -583,11 +601,50 @@ class MainActivity : Activity() {
         say(summary(shown[index]))
     }
 
-    /** Re-sets the status text so the live region speaks it again. */
-    private fun repeatAnnouncement() {
-        val current = controller.status
-        statusView.text = ""
-        statusView.post { if (!isDestroyed) statusView.text = current }
+    private fun repeatAnnouncement() = feedback.repeat(controller.status)
+
+    private fun speechSettings() {
+        val modes = listOf("Screen reader", "Android text to speech", "Silent")
+        val mode = spinner(modes, modes.getOrElse(prefs.getInt("speech_mode", 0)) { modes.first() })
+        val live = CheckBox(this).apply { text = "Read replies live instead of completed previews"; isChecked = prefs.getBoolean("live", false) }
+        val checks = speechEvents.map { (key, name) -> CheckBox(this).apply {
+            text = "Announce $name"; isChecked = prefs.getBoolean("speak_$key", true)
+        } }
+        form("Speech output and events", listOf(labeled("Speech output", mode), live) + checks) {
+            prefs.edit().apply {
+                putInt("speech_mode", mode.selectedItemPosition)
+                putBoolean("live", live.isChecked)
+                speechEvents.keys.forEachIndexed { i, key -> putBoolean("speak_$key", checks[i].isChecked) }
+            }.apply()
+            feedback.reset()
+            say("Speech preferences saved")
+            null
+        }
+    }
+
+    private fun soundPacks() {
+        val active = prefs.getInt("sound_pack", 0)
+        pick("Edit sound pack", (0..2).map { "Pack ${it+1}" + if (it == active) ", active" else "" }) { pack ->
+            val fields = mutableListOf<View>()
+            val choices = defaultSounds.map { (event, default) ->
+                val selected = prefs.getInt("tone_${pack}_$event", default)
+                val choice = spinner(soundNames, soundNames.getOrElse(selected) { soundNames.first() })
+                val label = speechEvents.getValue(event)
+                fields.add(labeled(label, choice))
+                fields.add(button("Preview $label") { controller.sound(event, preview = choice.selectedItemPosition) })
+                choice
+            }
+            form("Save and activate pack ${pack+1}", fields) {
+                prefs.edit().apply {
+                    putInt("sound_pack", pack)
+                    defaultSounds.keys.forEachIndexed { i, event ->
+                        putInt("tone_${pack}_$event", choices[i].selectedItemPosition)
+                    }
+                }.apply()
+                say("Sound pack ${pack+1} selected. Enable event sounds or the working sound in Preferences.")
+                null
+            }
+        }
     }
 
     private fun readText(title: String, text: String) {
@@ -906,7 +963,7 @@ class MainActivity : Activity() {
             "Repeat last announcement" to ::repeatAnnouncement,
             "Delete conversation" to { conversation()?.let { c -> confirm("Delete ${c.title}? This cannot be undone.") { store.deleteConversation(c.id); newChat() } } ?: say("Open a conversation first.") },
             "Compact conversation" to ::compact, "Usage report" to ::showUsage,
-            "Device assistance" to ::showDeviceAssistance, "Preferences" to ::showPreferences, "Diagnostics" to ::showDiagnostics,
+            "Device assistance" to ::showDeviceAssistance, "Preferences" to ::showPreferences, "Speech output and events" to ::speechSettings, "Sound packs" to ::soundPacks, "Stop speech" to { feedback.stop() }, "Diagnostics" to ::showDiagnostics,
             "Check for updates" to { checkForUpdates(quiet = false) }, "Help" to ::showHelp,
             "Report an issue on GitHub" to ::showReportIssue, "About" to ::showAbout,
         )
@@ -1166,7 +1223,7 @@ class MainActivity : Activity() {
                 }
                 3 -> {
                     store.setChatProfile(chat.id, null)
-                    prefs.edit().remove("sounds_${chat.id}").remove("read_reply_${chat.id}").apply()
+                    prefs.edit().remove("sounds_${chat.id}").remove("read_reply_${chat.id}").remove("live_${chat.id}").apply()
                     refresh()
                     say("Using the profile and general preferences.")
                 }
@@ -1773,6 +1830,8 @@ class MainActivity : Activity() {
             Thinking: when a model shares its thinking, a Thinking row appears before the answer, says how many words it has, and opens to read or copy. It is said once when it starts, never read aloud as it streams, and it is not saved.
 
             Tools: when a response uses a tool or a subagent, one row per tool or subagent appears before the answer, with its name and whether it is running or done. Activate a row to read the tool name and its summary in full. A tool is announced once on the status line when it starts; the rows themselves are not saved.
+
+            Speech output and events lets you choose screen reader announcements, Android text to speech or silence. Control+Space sends or stops the open chat. Live reading follows the open chat. Stop speech clears pending app speech. Sound packs lets you preview and assign tones for each event in three separate packs.
 
             Working sound: in Preferences, Working sound can play a short soft tone every 2 seconds or every 5 seconds while a request runs, so you know BlindPilot is still working. It is off by default and never speaks or changes the announcements.
 

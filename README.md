@@ -54,6 +54,12 @@ Download the APK from the latest release and open it on the device. Android 9 or
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
+## Speech and sound packs
+
+Menu, Speech output and events selects the screen reader, Android text to speech or silent status text. Choose events individually. Enable live replies globally or in Conversation settings. Stop speech cancels pending app narration for the current reply. Control+Space sends or stops the open chat. Screen reader gestures remain under Android control.
+
+Menu, Sound packs edits three sets of event tones. Choose Silent or preview a tone for each event. Save activates the pack. Enable event sounds and the working sound in Preferences.
+
 ## Credits
 
 See [CREDITS.md](CREDITS.md) for where the ideas behind this project came from, and the third-party projects it builds on.
