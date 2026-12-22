@@ -54,6 +54,10 @@ Download the APK from the latest release and open it on the device. Android 9 or
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
+## Remote conversations
+
+Menu, Remote conversations drives a conversation on another computer signed in to the same Brynify account: choose the computer, open one of its BlindPilot conversations, and read its answer as it streams, send messages, stop the response, and answer its questions and permission prompts from here. Sign in with your Brynify account on this device first; the computer at the other end needs BlindPilot listening (its Brynify menu, Listen for requests). Sharing as View there limits this device to watching.
+
 ## Speech and sound packs
 
 Menu, Speech output and events selects the screen reader, Android text to speech or silent status text. Choose events individually. Enable live replies globally or in Conversation settings. Stop speech cancels pending app narration for the current reply. Control+Space sends or stops the open chat. Screen reader gestures remain under Android control.

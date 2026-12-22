@@ -952,6 +952,7 @@ class MainActivity : Activity() {
             "Archived conversations" to ::showArchivedConversations,
             "Accounts" to ::showAccounts, "Profiles" to ::showProfiles, "On-device models" to ::showLocalModels,
             "Scheduled prompts" to { startActivity(Intent(this, ScheduleActivity::class.java)) },
+            "Remote conversations" to { startActivity(Intent(this, org.blindpilot.android.remote.RemoteActivity::class.java)) },
             "Hermes sessions" to ::showHermesSessions, "Hermes commands" to ::showHermesCommands,
             "Rename conversation" to { conversation()?.let { c -> textPrompt("Conversation title", c.title) { store.rename(c.id, it) } } ?: say("Open a conversation first.") },
             "Export conversation" to { if (conversationId.isEmpty()) say("Open a conversation first.") else export(conversationId) },
