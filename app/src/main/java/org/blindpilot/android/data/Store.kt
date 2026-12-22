@@ -51,7 +51,7 @@ class KeystoreSecrets(context: Context) : Secrets {
 data class MessageRow(val id:Long,val message:ChatMessage,val state:String)
 data class Conversation(val id:String,val title:String,val accountId:String,val profileId:String,val updated:Long,val draft:String,val pinned:Boolean=false,val archived:Boolean=false)
 
-class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(context)) : SQLiteOpenHelper(context,"blindpilot.db",null,5) {
+class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(context)) : SQLiteOpenHelper(context,"blindpilot.db",null,6) {
     private val files = context.filesDir
     override fun onCreate(db:SQLiteDatabase) {
         db.execSQL("CREATE TABLE accounts(id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
@@ -60,11 +60,13 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
         db.execSQL("CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,attachments TEXT NOT NULL,state TEXT NOT NULL)")
         db.execSQL("CREATE INDEX messages_conversation ON messages(conversation_id,id)")
         db.execSQL("CREATE TABLE prompts(id TEXT PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0)")
+        createResponseDetails(db)
         createConversationGroups(db)
         createConversationUsage(db)
     }
     // Runs inside SQLiteOpenHelper's transaction, so a failed step leaves version 1 intact.
     override fun onUpgrade(db:SQLiteDatabase,oldVersion:Int,newVersion:Int) {
+        if (oldVersion < 6) createResponseDetails(db)
         if(oldVersion<2) {
             // Version 2: prompts keep the order you give them; existing ones start alphabetical, as they were shown.
             db.execSQL("ALTER TABLE prompts ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
@@ -137,13 +139,31 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
         } }
     }
     fun deleteAccount(id:String) { writableDatabase.delete("accounts","id=?",arrayOf(id)); secrets.remove(id) }
-    fun saveProfile(p:Profile) {
-        val j=JSONObject().put("name",p.name).put("systemPrompt",p.systemPrompt).put("temperature",p.temperature).put("maxTokens",p.maxTokens).put("contextSize",p.contextSize).put("reasoningEffort",p.reasoningEffort).put("serverTools",JSONArray(p.serverTools)).put("streaming",p.streaming).put("accountId",p.accountId).put("model",p.model)
-        writableDatabase.insertWithOnConflict("profiles",null,ContentValues().apply { put("id",p.id); put("payload",j.toString()) },SQLiteDatabase.CONFLICT_REPLACE)
+    private fun profileJson(p: Profile) = JSONObject().put("name",p.name).put("systemPrompt",p.systemPrompt).put("temperature",p.temperature).put("maxTokens",p.maxTokens).put("contextSize",p.contextSize).put("reasoningEffort",p.reasoningEffort).put("serverTools",JSONArray(p.serverTools)).put("streaming",p.streaming).put("accountId",p.accountId).put("model",p.model)
+
+    private fun readProfile(id: String, j: JSONObject): Profile {
+        val tools = j.optJSONArray("serverTools") ?: JSONArray()
+        return Profile(id=id,name=j.getString("name"),systemPrompt=j.optString("systemPrompt"),temperature=j.optDouble("temperature",0.7),maxTokens=j.optInt("maxTokens",2048),contextSize=j.optInt("contextSize",4096),reasoningEffort=j.optString("reasoningEffort"),serverTools=List(tools.length()) { tools.getString(it) },streaming=j.optBoolean("streaming",true),accountId=j.optString("accountId"),model=j.optString("model"))
     }
-    fun profiles():List<Profile> = readableDatabase.rawQuery("SELECT id,payload FROM profiles ORDER BY rowid",null).use { c -> buildList {
-        while(c.moveToNext()) { val j=JSONObject(c.getString(1)); val tools=j.optJSONArray("serverTools")?:JSONArray(); add(Profile(id=c.getString(0),name=j.getString("name"),systemPrompt=j.optString("systemPrompt"),temperature=j.optDouble("temperature",0.7),maxTokens=j.optInt("maxTokens",2048),contextSize=j.optInt("contextSize",4096),reasoningEffort=j.optString("reasoningEffort"),serverTools=List(tools.length()) { tools.getString(it) },streaming=j.optBoolean("streaming",true),accountId=j.optString("accountId"),model=j.optString("model"))) }
-    } }
+
+    fun saveProfile(p: Profile) {
+        writableDatabase.insertWithOnConflict("profiles",null,ContentValues().apply { put("id",p.id); put("payload",profileJson(p).toString()) },SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun profiles(): List<Profile> = readableDatabase.rawQuery("SELECT id,payload FROM profiles ORDER BY rowid",null).use { c ->
+        buildList { while(c.moveToNext()) add(readProfile(c.getString(0), JSONObject(c.getString(1)))) }
+    }
+
+    fun setChatProfile(chat: String, profile: Profile?) {
+        writableDatabase.update("conversations", ContentValues().apply {
+            put("settings", profile?.let { profileJson(it).toString() })
+        }, "id=?", arrayOf(chat))
+    }
+
+    fun chatProfile(chat: String): Profile? = readableDatabase.rawQuery(
+        "SELECT profile_id,settings FROM conversations WHERE id=?", arrayOf(chat)
+    ).use { c -> if (c.moveToFirst() && !c.isNull(1)) readProfile(c.getString(0), JSONObject(c.getString(1))) else null }
+
     fun deleteProfile(id:String) { writableDatabase.delete("profiles","id=?",arrayOf(id)) }
     fun newConversation(title:String,accountId:String,profileId:String):String {
         val id=UUID.randomUUID().toString()
@@ -195,6 +215,39 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
     fun messages(conversationId:String):List<ChatMessage> = readableDatabase.rawQuery("SELECT role,content,attachments FROM messages WHERE conversation_id=? ORDER BY id",arrayOf(conversationId)).use { c -> buildList { while(c.moveToNext()) add(ChatMessage(c.getString(0),c.getString(1),parseAttachments(c.getString(2)))) } }
     fun rows(conversationId:String):List<MessageRow> = readableDatabase.rawQuery("SELECT id,role,content,attachments,state FROM messages WHERE conversation_id=? ORDER BY id",arrayOf(conversationId)).use { c -> buildList { while(c.moveToNext()) add(MessageRow(c.getLong(0),ChatMessage(c.getString(1),c.getString(2),parseAttachments(c.getString(3))),c.getString(4))) } }
     // ponytail: attachment files of removed messages stay on disk; sweep unreferenced files if storage matters.
+    private fun createResponseDetails(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE conversations ADD COLUMN settings TEXT")
+        db.execSQL("CREATE TABLE response_details(message_id INTEGER PRIMARY KEY,model TEXT NOT NULL,details TEXT NOT NULL)")
+        db.execSQL("CREATE TRIGGER remove_response_details AFTER DELETE ON messages BEGIN DELETE FROM response_details WHERE message_id=old.id; END")
+    }
+
+    fun recordResponse(id: Long, model: String, usage: TurnUsage?) {
+        val details = listOfNotNull(
+            usage?.promptTokens?.let { "Input tokens: $it" },
+            usage?.completionTokens?.let { "Output tokens: $it" },
+            usage?.totalTokens?.let { "Total tokens: $it" },
+            usage?.cost?.let { "Cost in US dollars: $it" },
+        ).joinToString("\n")
+        writableDatabase.execSQL("INSERT OR REPLACE INTO response_details SELECT id,?,? FROM messages WHERE id=?",
+            arrayOf<Any>(model, details, id))
+    }
+
+    fun responseDetails(id: Long): String = readableDatabase.rawQuery(
+        "SELECT model,details FROM response_details WHERE message_id=?", arrayOf(id.toString())
+    ).use { cursor ->
+        if (!cursor.moveToFirst()) "" else listOf(
+            cursor.getString(0).takeIf { it.isNotBlank() }?.let { "Model: $it" }.orEmpty(),
+            cursor.getString(1)
+        ).filter { it.isNotEmpty() }.joinToString("\n")
+    }
+
+    fun deleteFrom(conversationId: String, id: Long): Int {
+        require(id > 0)
+        return writableDatabase.delete("messages",
+            "conversation_id=? AND id>=? AND EXISTS (SELECT 1 FROM messages WHERE conversation_id=? AND id=?)",
+            arrayOf(conversationId, id.toString(), conversationId, id.toString()))
+    }
+
     fun deleteMessage(id:Long) { writableDatabase.delete("messages","id=?",arrayOf(id.toString())) }
     fun deleteMessagesAfter(conversationId:String,id:Long) { writableDatabase.delete("messages","conversation_id=? AND id>?",arrayOf(conversationId,id.toString())) }
     fun deleteConversation(id:String) {

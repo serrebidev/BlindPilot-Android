@@ -54,6 +54,7 @@ class MainActivity : Activity() {
     private lateinit var adapter: ArrayAdapter<String>
     private lateinit var messagesList: ListView
     private lateinit var attachmentsView: TextView
+    private val pending get() = attachmentsByChat.getOrPut(conversationId) { mutableListOf() }
     private lateinit var composer: EditText
     private lateinit var deviceActions: CheckBox
     private var rows = listOf<MessageRow>()
@@ -127,7 +128,7 @@ class MainActivity : Activity() {
         root.addView(statusView)
         attachmentsView = TextView(this)
         root.addView(attachmentsView)
-        root.addView(row(button("Attach file") { pickAttachment() }, button("Remove attachments") { pending.clear(); refresh() }, button("Prompts") { showPrompts() }))
+        root.addView(row(button("Attach file") { attachmentOptions() }, button("Remove attachments") { removeAttachments() }, button("Prompts") { showPrompts() }))
         composer = EditText(this).apply {
             hint = "Message"; minLines = 2; maxLines = 6
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -175,9 +176,12 @@ class MainActivity : Activity() {
     private fun conversation() = store.conversation(conversationId)
     private fun currentAccount(): Account? {
         val id = conversation()?.accountId ?: prefs.getString("account", "")
-        return accounts.find { it.id == id } ?: accounts.firstOrNull()
+        val account = accounts.find { it.id == id } ?: return accounts.firstOrNull()
+        val settings = if (conversationId.isEmpty()) null else store.chatProfile(conversationId)
+        return if (settings != null && settings.accountId == account.id && settings.model.isNotBlank()) account.copy(model = settings.model) else account
     }
     private fun currentProfile(): Profile {
+        if (conversationId.isNotEmpty()) store.chatProfile(conversationId)?.let { return it }
         val all = store.profiles()
         val id = conversation()?.profileId ?: prefs.getString("profile", "")
         return all.find { it.id == id } ?: all.first()
@@ -198,6 +202,7 @@ class MainActivity : Activity() {
         modelButton.text = "Model: ${account?.let { modelName(it) }?.ifBlank { null } ?: "not chosen"}"
         profileButton.text = "Profile: ${currentProfile().name}"
         controller.viewing = conversationId
+        val previousResponse = rows.lastOrNull()
         val latest = if (conversation == null) emptyList() else store.rows(conversation.id)
         val thinking = conversation?.let { controller.thinking(it.id) }
         val activity = conversation?.let { controller.activities(it.id) }
@@ -214,7 +219,23 @@ class MainActivity : Activity() {
             return extra
         }
         val display = latest.flatMap { row -> extras(row) + row }
-        if (latest != rows || display != shown) { rows = latest; shown = display; adapter.clear(); adapter.addAll(shown.map(::summary)) }
+        if (latest != rows || display != shown) {
+            rows = latest
+            shown = display
+            val labels = shown.map(::summary)
+            if (adapter.count != labels.size || labels.indices.any { adapter.getItem(it) != labels[it] }) {
+                adapter.setNotifyOnChange(false)
+                adapter.clear()
+                adapter.addAll(labels)
+                adapter.notifyDataSetChanged()
+            }
+            val last = latest.lastOrNull()
+            if (last != null && last.id == previousResponse?.id && previousResponse.state == "streaming" &&
+                last.state == "complete" && last.message.role == "assistant" && controller.foreground &&
+                prefs.getBoolean("read_reply_$conversationId", prefs.getBoolean("read_replies", false))) {
+                statusView.post { if (controller.foreground && rows.lastOrNull()?.id == last.id) statusView.text = summary(last) }
+            }
+        }
         if (statusView.text.toString() != controller.status) statusView.text = controller.status
         attachmentsView.text = if (pending.isEmpty()) "No attachments" else "Attachments: " + pending.joinToString { it.name }
     }
@@ -231,6 +252,7 @@ class MainActivity : Activity() {
         val note = when (state) { "streaming" -> " (writing)"; "interrupted" -> " (interrupted)"; "error" -> " (error)"; else -> "" }
         if (message.role == "thinking") {
             // Thinking runs longer than the answer; the row says how much, and opening it reads it.
+            if (message.content.length > 4096) return "Thinking$note. Open to read."
             val words = message.content.split(Regex("\\s+")).count { it.isNotEmpty() }
             return "Thinking$note: $words ${if (words == 1) "word" else "words"}. Open to read."
         }
@@ -241,7 +263,7 @@ class MainActivity : Activity() {
         }
         val files = if (message.attachments.isEmpty()) "" else " Attachments: " + message.attachments.joinToString { it.name } + "."
         val text = message.content.ifBlank { "No text yet." }
-        val preview = if (text.length <= 400) text else text.take(400) + "… Open to read all ${text.length} characters."
+        val preview = if (state == "streaming" && text.length > 400) text.take(400) + "… Open to read." else if (text.length <= 400) text else text.take(400) + "… Open to read all ${text.length} characters."
         return "$who$note: $preview$files"
     }
 
@@ -264,15 +286,16 @@ class MainActivity : Activity() {
         val account = currentAccount() ?: return say("Add an account first: open Menu, then Accounts.")
         if (account.model.isBlank() && account.provider != "hermes") return say("Choose a model first with the Model button.")
         val profile = currentProfile()
+        val sending = pending
         if (conversationId.isEmpty()) conversationId = store.newConversation(text.lineSequence().first().take(60).ifBlank { "Attachment" }, account.id, profile.id)
         keepOpen(conversationId)
         val history = store.rows(conversationId).filter { it.state == "complete" }.map { it.message }
-        val request = ChatRequest(account, profile, history + ChatMessage("user", text, pending.toList()))
+        val request = ChatRequest(account, profile, history + ChatMessage("user", text, sending.toList()))
         try { controller.send(conversationId, request, deviceActions.isChecked) } catch (e: Exception) { return say(ChatController.safeError(e)) }
         controller.sound(ToneGenerator.TONE_PROP_BEEP)
         // Confirms what dictation or a paste actually sent.
-        if (pref(ChatController.PREF_READ_BACK)) say("Sent: " + text.ifBlank { pending.joinToString { it.name } }.take(300))
-        pending.clear()
+        if (pref(ChatController.PREF_READ_BACK)) say("Sent: " + text.ifBlank { sending.joinToString { it.name } }.take(300))
+        sending.clear()
         composer.setText("")
         store.setDraft(conversationId, "")
         refresh()
@@ -395,8 +418,8 @@ class MainActivity : Activity() {
                 // and the platform default must not be compounded on every bind.
                 if (this is TextView) {
                     val base = getTag(R.id.text_size_base) as? Float
-                        ?: (textSize / resources.displayMetrics.scaledDensity).also { setTag(R.id.text_size_base, it) }
-                    textSize = base * textSizeMultiplier()
+                        ?: textSize.also { setTag(R.id.text_size_base, it) }
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, base * textSizeMultiplier())
                 }
                 accessibilityDelegate = object : View.AccessibilityDelegate() {
                     override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
@@ -440,6 +463,12 @@ class MainActivity : Activity() {
         if (links.isNotEmpty()) actions += "Links" to { pick("Links", links) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(links[it]))) } }
         val code = codeIn(text)
         if (code.isNotEmpty()) actions += "Copy code block" to { pick("Code blocks", code.mapIndexed { i, c -> "Block ${i + 1}: " + c.lineSequence().first().take(80) }) { copy(code[it], "Code block") } }
+        actions += "Details" to {
+            val details = listOf(row.state, "Characters: ${text.length}", store.responseDetails(row.id),
+                if (row.state == "error") text else "").filter { it.isNotBlank() }
+            AlertDialog.Builder(this).setTitle("Message details").setMessage(details.joinToString("\n")).setPositiveButton("Close", null).show()
+        }
+        actions += "Delete from here" to { deleteFrom(row) }
         actions += "Delete" to { confirm("Delete this message?") { store.deleteMessage(row.id); refresh(); say("Message deleted") } }
         return actions
     }
@@ -487,13 +516,63 @@ class MainActivity : Activity() {
         val source = conversation() ?: return
         val id = store.newConversation("${source.title} (retry)", source.accountId, source.profileId)
         rows.filter { it.id < user.id }.forEach { store.addMessage(id, it.message, it.state) }
+        openConversation(id)
         pending.clear()
         pending.addAll(user.message.attachments)
-        openConversation(id)
+        refresh()
         composer.setText(user.message.content)
         composer.setSelection(composer.text.length)
         composer.requestFocus()
         say("Retry ready: your message is in the composer with the earlier history kept. Choose Send when ready.")
+    }
+
+    private fun deleteFrom(row: MessageRow) {
+        val id = conversationId
+        if (controller.running(id)) return say("Stop the response first.")
+        val count = rows.count { it.id >= row.id }
+        confirm("Delete this message and all later messages ($count in total)? This cannot be undone.") {
+            if (conversationId != id || controller.running(id) || rows.count { it.id >= row.id } != count) {
+                say("Conversation changed. Nothing deleted.")
+            } else {
+                val removed = store.deleteFrom(id, row.id)
+                refresh()
+                say("Deleted $removed messages.")
+            }
+        }
+    }
+
+    private fun browseMessages() {
+        val groups = listOf("Your messages", "Responses", "Errors", "Thinking", "Tools and subagents")
+        pick("Browse messages", groups) { group ->
+            val matches = shown.filter {
+                when (group) {
+                    0 -> it.message.role == "user"
+                    1 -> it.message.role == "assistant"
+                    2 -> it.state == "error"
+                    3 -> it.message.role == "thinking"
+                    else -> it.message.role == "tool" || it.message.role == "subagent"
+                }
+            }
+            if (matches.isEmpty()) say("No matches in this conversation.")
+            else pick(groups[group], matches.map(::summary)) { index ->
+                val position = shown.indexOfFirst { it.id == matches[index].id }
+                if (position >= 0) {
+                    messagesList.requestFocus()
+                    messagesList.setSelection(position)
+                    openMessage(position)
+                }
+            }
+        }
+    }
+
+    private fun responseSpeech() {
+        val id = conversationId
+        if (id.isEmpty()) return say("Open a conversation first.")
+        pick("Read completed response previews", listOf("Use Preferences", "On", "Off")) { choice ->
+            val key = "read_reply_$id"
+            prefs.edit().apply { if (choice == 0) remove(key) else putBoolean(key, choice == 1) }.apply()
+            say("Response speech updated for this conversation.")
+        }
     }
 
     private fun jumpToLatest() {
@@ -822,6 +901,7 @@ class MainActivity : Activity() {
             "Copy conversation" to { if (conversationId.isEmpty()) say("Open a conversation first.") else copyConversation(conversationId) },
             "Browse code blocks" to ::browseCode,
             "Browse links" to ::browseLinks,
+            "Conversation settings" to ::chatSettings, "Browse messages by type" to ::browseMessages, "Response speech for this conversation" to ::responseSpeech,
             "Jump to latest response" to ::jumpToLatest,
             "Repeat last announcement" to ::repeatAnnouncement,
             "Delete conversation" to { conversation()?.let { c -> confirm("Delete ${c.title}? This cannot be undone.") { store.deleteConversation(c.id); newChat() } } ?: say("Open a conversation first.") },
@@ -971,7 +1051,16 @@ class MainActivity : Activity() {
 
     private fun chooseModel() {
         val account = currentAccount() ?: return say("Add an account first: open Menu, then Accounts.")
-        fun save(model: String) { recordRecentModel(model); store.saveAccount(account.copy(model = model)); reloadAccounts(); refresh(); say("Model set to ${modelName(account.copy(model = model))}") }
+        val chat = conversationId
+        fun save(model: String) {
+            recordRecentModel(model)
+            if (chat.isEmpty()) store.saveAccount(account.copy(model = model))
+            else if (chat == conversationId) store.setChatProfile(chat, currentProfile().copy(model = model, accountId = account.id))
+            else return say("Conversation changed. Model unchanged.")
+            reloadAccounts()
+            refresh()
+            say("Model set to ${modelName(account.copy(model = model))}")
+        }
         when (account.provider) {
             "samsung" -> say(SAMSUNG_PENDING)
             "local" -> {
@@ -1046,7 +1135,7 @@ class MainActivity : Activity() {
         reloadAccounts()
         val account = accounts.find { it.id == profile.accountId }?.let { if (profile.model.isBlank()) it else it.copy(model = profile.model).also(store::saveAccount) }
         prefs.edit().putString("profile", profile.id).apply { if (account != null) putString("account", account.id) }.apply()
-        conversation()?.let { store.setConversationAccount(it.id, account?.id ?: it.accountId, profile.id) }
+        conversation()?.let { store.setChatProfile(it.id, null); store.setConversationAccount(it.id, account?.id ?: it.accountId, profile.id) }
         reloadAccounts()
         refresh()
         say("Using profile ${profile.name}" + (account?.let { ", ${it.name}, ${modelName(it)}" } ?: ""))
@@ -1064,7 +1153,28 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun editProfile(profile: Profile) {
+    private fun chatSettings() {
+        val chat = conversation() ?: return say("Open a conversation first.")
+        val account = currentAccount()
+        pick("Conversation settings", listOf("Model and instructions", "Response speech", "Event sounds", "Restore defaults")) { choice ->
+            when (choice) {
+                0 -> editProfile(currentProfile().copy(accountId = account?.id.orEmpty(), model = account?.model.orEmpty()), chat.id)
+                1 -> responseSpeech()
+                2 -> pick("Event sounds", listOf("Use Preferences", "On", "Off")) { mode ->
+                    prefs.edit().apply { if (mode == 0) remove("sounds_${chat.id}") else putBoolean("sounds_${chat.id}", mode == 1) }.apply()
+                    say("Sound settings updated.")
+                }
+                3 -> {
+                    store.setChatProfile(chat.id, null)
+                    prefs.edit().remove("sounds_${chat.id}").remove("read_reply_${chat.id}").apply()
+                    refresh()
+                    say("Using the profile and general preferences.")
+                }
+            }
+        }
+    }
+
+    private fun editProfile(profile: Profile, chatId: String? = null) {
         val name = input(profile.name)
         val system = input(profile.systemPrompt, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE).apply { minLines = 3 }
         val number = InputType.TYPE_CLASS_NUMBER
@@ -1088,16 +1198,19 @@ class MainActivity : Activity() {
         reloadAccounts()
         val account = spinner(listOf("Keep current account") + accounts.map { it.name }, accounts.find { it.id == profile.accountId }?.name ?: "")
         val model = input(profile.model)
-        form("Profile", listOf(labeled("Profile name", name), labeled("Default account", account), labeled("Default model ID, used with the default account", model),
+        val fields = if (chatId == null) listOf(labeled("Profile name", name), labeled("Default account", account),
+            labeled("Default model ID, used with the default account", model)) else listOf(labeled("Model ID for this chat", model))
+        form(if (chatId == null) "Profile" else "Conversation settings", fields + listOf(
             labeled("System prompt", system), labeled("Temperature, 0 to 2", temperature),
             labeled("Maximum output tokens", maxTokens), labeled("Context size for on-device models", context), labeled("Reasoning effort", effort), streaming, toolsButton)) {
             val t = temperature.text.toString().toDoubleOrNull()?.takeIf { it in 0.0..2.0 } ?: return@form "Temperature must be a number from 0 to 2."
             val m = maxTokens.text.toString().toIntOrNull()?.takeIf { it > 0 } ?: return@form "Maximum output tokens must be a positive number."
             val c = context.text.toString().toIntOrNull()?.takeIf { it in 128..16384 } ?: return@form "Context size must be from 128 to 16384."
             if (name.text.isBlank()) return@form "Enter a profile name."
-            store.saveProfile(profile.copy(name = name.text.toString().trim(), systemPrompt = system.text.toString(), temperature = t, maxTokens = m, contextSize = c,
+            val updated = profile.copy(name = name.text.toString().trim(), systemPrompt = system.text.toString(), temperature = t, maxTokens = m, contextSize = c,
                 reasoningEffort = efforts[effort.selectedItemPosition], streaming = streaming.isChecked, serverTools = toolIds.filter { it in tools },
-                accountId = accounts.getOrNull(account.selectedItemPosition - 1)?.id.orEmpty(), model = model.text.toString().trim()))
+                accountId = if (chatId != null) profile.accountId else accounts.getOrNull(account.selectedItemPosition - 1)?.id.orEmpty(), model = model.text.toString().trim())
+            if (chatId == null) store.saveProfile(updated) else store.setChatProfile(chatId, updated)
             null
         }
     }
@@ -1290,7 +1403,7 @@ class MainActivity : Activity() {
     // Preferences, updates, usage, compact and Ask Aside
 
     /** Every preference defaults on except sounds, enter-to-send and haptics, which default off. */
-    private fun pref(key: String) = prefs.getBoolean(key, key !in setOf(ChatController.PREF_SOUNDS, ChatController.PREF_ENTER_TO_SEND, ChatController.PREF_HAPTICS))
+    private fun pref(key: String) = prefs.getBoolean(key, key !in setOf("read_replies", ChatController.PREF_SOUNDS, ChatController.PREF_ENTER_TO_SEND, ChatController.PREF_HAPTICS))
 
     /** Multiplier from the text size preference. An unset or unknown value is Default, so existing users see no change. */
     private fun textSizeMultiplier(): Float {
@@ -1303,6 +1416,7 @@ class MainActivity : Activity() {
 
     private fun showPreferences() {
         val options = listOf(
+            "read_replies" to "Read a preview of completed responses in the open chat",
             ChatController.PREF_READ_BACK to "Read back each message when it is sent",
             ChatController.PREF_SOUNDS to "Play sounds when a message is sent, answered, or fails",
             ChatController.PREF_NOTIFY to "Notify when a task finishes while BlindPilot is in the background",
@@ -1487,6 +1601,72 @@ class MainActivity : Activity() {
     // Documents
 
     @Suppress("DEPRECATION")
+    private fun attachmentOptions() {
+        pick("Add attachment", listOf("Choose file or photo", "Take a photo", "Paste from clipboard")) { choice ->
+            when (choice) {
+                0 -> pickAttachment()
+                1 -> try {
+                    startActivityForResult(Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE), REQUEST_CAMERA)
+                } catch (_: ActivityNotFoundException) { say("No camera app available.") }
+                catch (_: SecurityException) { say("Camera access denied.") }
+                else -> {
+                    val clip = getSystemService(ClipboardManager::class.java).primaryClip
+                    val item = if (clip != null && clip.itemCount > 0) clip.getItemAt(0) else null
+                    val uri = item?.uri
+                    when {
+                        uri?.scheme == "content" -> attachDocument(uri)
+                        !item?.text.isNullOrBlank() -> composer.text.insert(composer.selectionStart.coerceAtLeast(0), item!!.text)
+                        else -> say("Copy text, an image or a file first.")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun removeAttachments() {
+        if (pending.isEmpty()) return say("No attachments.")
+        val files = pending.toList()
+        pick("Remove attachment", files.map { it.name } + "Remove all") { index ->
+            if (index == files.size) pending.removeAll(files.toSet()) else pending.remove(files[index])
+            refresh()
+            say("Attachments remaining: ${pending.size}")
+        }
+    }
+
+    private fun attachDocument(uri: Uri) {
+        val chat = conversationId
+        task("Adding attachment") { cancel ->
+            val (name, size) = describe(uri)
+            val limit = 25L * 1024 * 1024
+            require(size <= limit) { "Attachments must be 25 MB or smaller." }
+            val file = File(filesDir, "attachments/${UUID.randomUUID()}/content").apply { parentFile!!.mkdirs() }
+            try {
+                requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                    file.outputStream().use { output ->
+                        val buffer = ByteArray(65536)
+                        var bytes = 0L
+                        while (true) {
+                            cancel.check()
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            bytes += n
+                            require(bytes <= limit) { "Attachments must be 25 MB or smaller." }
+                            output.write(buffer, 0, n)
+                        }
+                    }
+                }
+                cancel.check()
+                val attachment = Attachment(name, contentResolver.getType(uri) ?: "application/octet-stream", file.canonicalPath)
+                ui { if (chat == conversationId) { pending.add(attachment); refresh() } else file.delete() }
+                "Attached $name"
+            } catch (e: Exception) {
+                file.delete()
+                throw e
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun pickAttachment() = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
         .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "application/pdf", "text/*", "application/json")), REQUEST_ATTACH)
 
@@ -1495,19 +1675,23 @@ class MainActivity : Activity() {
         @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
         // Dictation results carry text extras, not a document Uri, so they are handled before the Uri check.
         if (requestCode == REQUEST_DICTATE) { onDictationResult(resultCode, data); return }
+        if (requestCode == REQUEST_CAMERA && resultCode == RESULT_OK) {
+            @Suppress("DEPRECATION")
+            val photo = data?.extras?.get("data") as? android.graphics.Bitmap ?: return say("The camera returned no photo.")
+            val chat = conversationId
+            task("Adding photo") { cancel ->
+                val file = File(filesDir, "attachments/${UUID.randomUUID()}/photo.jpg").apply { parentFile!!.mkdirs() }
+                file.outputStream().use { check(photo.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, it)) }
+                cancel.check()
+                ui { if (chat == conversationId) { pending.add(Attachment("photo.jpg", "image/jpeg", file.path)); refresh() } else file.delete() }
+                "Photo attached"
+            }
+            return
+        }
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
-            REQUEST_ATTACH -> task("Adding attachment") { cancel ->
-                val (name, size) = describe(uri)
-                require(size <= 25L * 1024 * 1024) { "Attachments must be 25 MB or smaller." }
-                val file = File(filesDir, "attachments/${UUID.randomUUID()}/" + name.replace(Regex("[\\\\/]"), "_")).apply { parentFile!!.mkdirs() }
-                contentResolver.openInputStream(uri)!!.use { input -> file.outputStream().use { output -> input.copyTo(output) } }
-                cancel.check()
-                val attachment = Attachment(name, contentResolver.getType(uri) ?: "application/octet-stream", file.canonicalPath)
-                ui { pending.add(attachment); refresh() }
-                "Attached $name"
-            }
+            REQUEST_ATTACH -> attachDocument(uri)
             REQUEST_MODEL -> task("Importing model. Choose Stop to cancel.") { cancel -> "${models.import(uri, cancel, progress("Importing")).name} imported" }
             REQUEST_EXPORT -> {
                 val id = exportId
@@ -1536,16 +1720,17 @@ class MainActivity : Activity() {
         private const val REQUEST_MODEL = 2
         private const val REQUEST_EXPORT = 3
         private const val REQUEST_DICTATE = 4
+        private const val REQUEST_CAMERA = 5
         private const val COMPACT_KEEP = 6
         /** Stored values and labels for the text size preference, in the same order. Default scales nothing. */
         private val TEXT_SIZE_VALUES = listOf("default", "larger", "largest")
         private val TEXT_SIZE_LABELS = listOf("Default", "Larger", "Largest")
         private val TEXT_SIZE_MULTIPLIERS = listOf(1.0f, 1.25f, 1.5f)
         /** Survives rotation; attachments wait here until sent. */
-        private val pending = mutableListOf<Attachment>()
+        private val attachmentsByChat = mutableMapOf<String, MutableList<Attachment>>()
         private val ACTION_IDS = listOf(R.id.item_action_0, R.id.item_action_1, R.id.item_action_2, R.id.item_action_3, R.id.item_action_4,
             R.id.item_action_5, R.id.item_action_6, R.id.item_action_7, R.id.item_action_8, R.id.item_action_9, R.id.item_action_10,
-            R.id.item_action_11, R.id.item_action_12, R.id.item_action_13, R.id.item_action_14, R.id.item_action_15)
+            R.id.item_action_11, R.id.item_action_12, R.id.item_action_13, R.id.item_action_14, R.id.item_action_15, R.id.item_action_16, R.id.item_action_17)
         private val MODEL_SORTS = listOf("A to Z", "Z to A", "Newest first", "Oldest first")
         private const val FAVOURITE_MODELS_KEY = "model_favourites"
         private const val RECENT_MODELS_KEY = "model_recents"

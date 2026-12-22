@@ -10,7 +10,12 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 
 ## Features
 
-- Cloud chat: OpenRouter, OpenAI, ChatGPT plan sign-in, Claude, Gemini, Z.AI, Moonshot AI, Kimi, DeepSeek, Demon Route, Venice AI, Command Code, OpenCode Go, Ollama (local, editable base URL, API key optional; cleartext allowed only to localhost and 127.0.0.1), and any OpenAI-compatible service. Streaming, cancellation, attachments (images, PDF, UTF-8 text), OpenRouter server tools, and reasoning effort.
+- Conversation settings override the model, instructions, reasoning, temperature, maximum output, streaming, OpenRouter tools, sounds and completion previews. Restore defaults returns to the profile and general preferences.
+- Browse messages by type lists prompts, answers, errors, thinking and tools. Details shows the recorded model and reported tokens and cost for new replies. Delete from here asks before removing the selected message and all later messages in this chat.
+- Attach file offers documents, a camera preview photo and clipboard content. Choose a saved photo for full resolution. Remove attachments lets you remove one item or all of them. Pending attachments stay with the chat.
+
+
+- Cloud chat: OpenRouter, OpenAI, ChatGPT plan sign-in, Claude, Gemini, Z.AI, Moonshot AI, Kimi, DeepSeek, Groq, Mistral, xAI, Ollama Cloud, Demon Route, Venice AI, Command Code, OpenCode Go, Ollama (local, editable base URL, API key optional; cleartext allowed only to localhost and 127.0.0.1), and any OpenAI-compatible service. Streaming, cancellation, attachments (images, PDF, UTF-8 text), OpenRouter server tools, and reasoning effort.
 - Remote Hermes over its WebSocket gateway: sessions, history, slash commands, questions, and approvals.
 - On-device models: llama.cpp runs GGUF models offline. Browse Hugging Face's GGUF index by most downloaded, most liked, trending, or recently updated. Or import a file or download from an address. Every download is checked against the publisher's SHA-256.
 - Device assistance: an opt-in accessibility service lets a model read the screen and propose one action at a time. You approve every action, and Stop is always available in the app and in the notification. Your screen reader stays on.

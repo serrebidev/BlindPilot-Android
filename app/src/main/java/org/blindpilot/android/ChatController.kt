@@ -77,7 +77,7 @@ class ChatController private constructor(private val context:Context) {
     private val workingTones by lazy { runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION,40) }.getOrNull() }
     private val working = WorkingSound(main,{ runCatching { workingTones?.startTone(ToneGenerator.TONE_PROP_BEEP,60) } },{ preferences.getString(PREF_WORKING_SOUND,"0")?.toLongOrNull() ?: 0L })
     /** Optional earcons for sent, answered and failed. Off unless chosen in Preferences. */
-    fun sound(tone:Int) { if(preferences.getBoolean(PREF_SOUNDS,false)) tones?.startTone(tone,150) }
+    fun sound(tone:Int, chat:String = viewing) { if(preferences.getBoolean("sounds_$chat",preferences.getBoolean(PREF_SOUNDS,false))) tones?.startTone(tone,150) }
     /** Optional short vibration mirroring the sent and finished sound events. Off unless chosen in Preferences; independent of the sounds preference. */
     fun buzz() {
         if(!preferences.getBoolean(PREF_HAPTICS,false)) return
@@ -88,7 +88,7 @@ class ChatController private constructor(private val context:Context) {
         }
     }
     private fun finished(conversationId:String,ok:Boolean,text:String) {
-        sound(if(ok) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK)
+        sound(if(ok) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK,conversationId)
         buzz()
         if(foreground || !preferences.getBoolean(PREF_NOTIFY,true)) return
         val manager=context.getSystemService(NotificationManager::class.java)
@@ -175,11 +175,14 @@ class ChatController private constructor(private val context:Context) {
         val text=StringBuilder();var savedAt=0L
         try {
             TaskService.start(context,cancel,deviceActions)
+            val model = if (request.account.provider == "local") java.io.File(request.account.model).name else request.account.model
+            store.recordResponse(responseId, model, null)
             val backend=backend(request.account,cancel)
             val events:(GenerationEvent)->Unit={ event ->
                 event.usage?.let { turn ->
                     usageTotals[conversationId]=(usageTotals[conversationId] ?: store.usageFor(conversationId) ?: ConversationUsage()).plus(turn)
                     store.addUsage(conversationId,turn)
+                    store.recordResponse(responseId, model, turn)
                 }
                 if(event.text.isNotEmpty()) text.append(event.text)
                 if(event.reasoning.isNotEmpty()) {

@@ -18,6 +18,40 @@ class StoreTest {
         context.deleteDatabase("blindpilot.db")
         return Store(context, MemorySecrets())
     }
+    @Test fun chatOverridesNeverAlterTheProfileOrAnotherChat() {
+        store().use { db ->
+            val profile = Profile(name = "Shared")
+            db.saveProfile(profile)
+            val a = db.newConversation("A", "acct", profile.id)
+            val b = db.newConversation("B", "acct", profile.id)
+            val custom = profile.copy(model = "test", temperature = 0.2, systemPrompt = "Short")
+            db.setChatProfile(a, custom)
+            assertEquals(custom, db.chatProfile(a))
+            assertNull(db.chatProfile(b))
+            assertEquals(profile, db.profiles().single())
+            db.setChatProfile(a, null)
+            assertNull(db.chatProfile(a))
+        }
+    }
+
+    @Test fun responseDetailsAndDeletionStayWithTheirMessage() {
+        store().use { db ->
+            val a = db.newConversation("A", "acct", "p")
+            val b = db.newConversation("B", "acct", "p")
+            val first = db.addMessage(a, ChatMessage("user", "keep"))
+            val reply = db.addMessage(a, ChatMessage("assistant", "answer"))
+            db.recordResponse(reply, "test-model", TurnUsage(totalTokens = 37))
+            assertEquals("Model: test-model\nTotal tokens: 37", db.responseDetails(reply))
+            db.addMessage(b, ChatMessage("user", "other chat"))
+            db.addMessage(a, ChatMessage("user", "last"))
+            assertEquals(0, db.deleteFrom(b, reply))
+            assertEquals(2, db.deleteFrom(a, reply))
+            assertEquals("", db.responseDetails(reply))
+            assertEquals(first, db.rows(a).single().id)
+            assertEquals("other chat", db.rows(b).single().message.content)
+        }
+    }
+
     @Test fun accountSecretsAreSeparateAndRoundTrip() {
         val store = store()
         val account = Account(name="Test", apiKey="private-key", credential="private-refresh")
@@ -168,7 +202,7 @@ class StoreTest {
         }
         val store = Store(context, MemorySecrets())
         // The v3 database now upgrades through v4 (pinned) all the way to v5 (archived).
-        assertEquals(5, store.readableDatabase.version)
+        assertEquals(6, store.readableDatabase.version)
         val columns = store.readableDatabase.rawQuery("PRAGMA table_info(conversations)", null).use { c ->
             buildList { while (c.moveToNext()) add(c.getString(1)) }
         }
@@ -199,7 +233,7 @@ class StoreTest {
             db.version = 4
         }
         val store = Store(context, MemorySecrets())
-        assertEquals(5, store.readableDatabase.version)
+        assertEquals(6, store.readableDatabase.version)
         val columns = store.readableDatabase.rawQuery("PRAGMA table_info(conversations)", null).use { c ->
             buildList { while (c.moveToNext()) add(c.getString(1)) }
         }
