@@ -16,7 +16,7 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 
 
 - Cloud chat: OpenRouter, OpenAI, ChatGPT plan sign-in, Claude, Gemini, Z.AI, Moonshot AI, Kimi, DeepSeek, Groq, Mistral, xAI, Ollama Cloud, Demon Route, Venice AI, Command Code, OpenCode Go, Ollama (local, editable base URL, API key optional; cleartext allowed only to localhost and 127.0.0.1), and any OpenAI-compatible service. Streaming, cancellation, attachments (images, PDF, UTF-8 text), OpenRouter server tools, and reasoning effort.
-- Coding agents: [OpenCode](https://opencode.ai) 2 on a computer, or on this device inside a small Alpine Linux environment that BlindPilot installs for you. Sessions with history, live answers, tool rows, questions, slash commands, a shell command, agents such as plan and build, changed files read in words, a project file browser, model provider keys, MCP servers, and ZIP import and export of on-device projects. The agent asks before it runs commands, changes files, or leaves the project folder.
+- Coding agents: [OpenCode](https://opencode.ai) 2 on a computer, or on this device inside a small Alpine Linux environment that BlindPilot installs for you. [Claude Code](https://code.claude.com) and [Codex](https://github.com/openai/codex) also run on this device. Sessions with history, live answers, tool rows, questions, slash commands, a shell command, agents such as plan and build, changed files read in words, a project file browser, model provider keys and browser sign-in, MCP servers, following a session that is already working, a terminal made for screen readers, the project's own web pages in your browser, and ZIP import and export of on-device projects. The agent asks before it runs commands, changes files, or leaves the project folder.
 - Send while a chat is working: the message waits in a queue, or stops the current answer, as you choose in Preferences.
 - Voice conversation: speak, hear the answer, and speak again. BlindPilot quick input can also be Android's digital assistant app.
 - Long chats can compact themselves before the next message. Task status says what each running chat is doing and for how long.
@@ -70,7 +70,9 @@ On a computer, set a password in `OPENCODE_SERVER_PASSWORD`, run `opencode serve
 
 On this device, open Menu, Coding agent, On this device, and confirm the setup. It downloads about 150 MB. Then connect a model provider under Menu, Coding agent, Model providers.
 
-The on-device agent is not in a security sandbox. It runs with BlindPilot's own permissions, so a command you approve can read or change BlindPilot's data. New sessions ask before every command and file change; keep that on unless you trust the project.
+Claude Code and Codex are separate installations on the same page, about 100 MB and 150 MB. After the installation, choose Sign in in the Coding agent menu. Claude Code takes a Claude account or an Anthropic API key, Codex a ChatGPT account or an OpenAI API key. For these two, the terminal, the changed files and the file browser use OpenCode's server, which needs no sign-in for that.
+
+The on-device agent is not in a security sandbox. It runs with BlindPilot's own permissions, so a command you approve can read or change BlindPilot's data. New sessions ask before every command and file change; keep that on unless you trust the project. Settings, hooks, plugins and MCP servers that a project brings along are not loaded on this device, because they can start programs without asking. This includes `opencode.json`, `.claude/settings.json`, `.mcp.json` and `.codex/config.toml`.
 
 ## Speech and sound packs
 

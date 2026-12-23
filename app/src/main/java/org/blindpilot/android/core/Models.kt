@@ -25,13 +25,16 @@ data class Account(
     /** Coding agents only: plain HTTP to an address on the user's own network. */
     val allowHttp: Boolean = false,
 ) {
-    val isAgent get() = provider == REMOTE_AGENT || provider == LOCAL_AGENT
+    val isOpenCode get() = provider == REMOTE_AGENT || provider == LOCAL_AGENT
+    val isAgent get() = isOpenCode || provider == CLAUDE_AGENT || provider == CODEX_AGENT
     /** Hermes and coding agents have a default model of their own. */
     val needsModel get() = provider != "hermes" && !isAgent
 
     companion object {
         const val REMOTE_AGENT = "opencode_agent"
         const val LOCAL_AGENT = "local_agent"
+        const val CLAUDE_AGENT = "claude_agent"
+        const val CODEX_AGENT = "codex_agent"
     }
 }
 
@@ -52,7 +55,9 @@ data class Profile(
 
 data class Attachment(val name: String, val mimeType: String, val path: String)
 data class ChatMessage(val role: String, val content: String, val attachments: List<Attachment> = emptyList())
-data class ChatRequest(val account: Account, val profile: Profile, val messages: List<ChatMessage>, val jsonOutput: Boolean = false)
+data class ChatRequest(val account: Account, val profile: Profile, val messages: List<ChatMessage>, val jsonOutput: Boolean = false,
+    /** Coding agents only: watch the work already running in the account's session and send nothing. */
+    val follow: Boolean = false)
 /** What a [GenerationEvent] describes: a plain status line, or one tool or subagent activity. */
 enum class GenerationEventKind { STATUS, TOOL, SUBAGENT }
 

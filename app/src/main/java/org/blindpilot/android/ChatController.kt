@@ -18,6 +18,9 @@ import android.os.VibratorManager
 import org.blindpilot.android.actions.ActionLoop
 import org.blindpilot.android.actions.DeviceAccessibilityService
 import org.blindpilot.android.actions.TaskService
+import org.blindpilot.android.agent.AgentTool
+import org.blindpilot.android.agent.ClaudeBackend
+import org.blindpilot.android.agent.CodexBackend
 import org.blindpilot.android.agent.LocalAgent
 import org.blindpilot.android.agent.OpenCodeBackend
 import org.blindpilot.android.backends.CloudBackend
@@ -171,11 +174,20 @@ class ChatController private constructor(private val context:Context) {
     fun agent(account:Account,cancel:Cancellation=Cancellation(),onSession:(String)->Unit={}) = OpenCodeBackend(
         onQuestion={ q -> ask(q.text,q.choices,false,cancel,q.multiSelect) },onSession=onSession,
         resolve={ a,c -> if(a.provider==Account.LOCAL_AGENT) localAgent.connect(a,c) else a })
+    internal fun claude(cancel:Cancellation=Cancellation(),onSession:(String)->Unit={}) = ClaudeBackend({ q -> ask(q.text,q.choices,false,cancel,q.multiSelect) },onSession,{ toolLog(AgentTool.CLAUDE) }) { folder,arguments,variables -> localAgent.start(AgentTool.CLAUDE,folder,arguments,variables) }
+    internal fun codex(cancel:Cancellation=Cancellation(),onSession:(String)->Unit={}) = CodexBackend({ q -> ask(q.text,q.choices,false,cancel,q.multiSelect) },onSession,{ toolLog(AgentTool.CODEX) }) { folder,arguments,variables -> localAgent.start(AgentTool.CODEX,folder,arguments,variables) }
+    private fun toolLog(tool:AgentTool) = localAgent.errors(tool).takeIf { it.isFile }?.readText().orEmpty()
+    /** Keeps the app and its programs running while the user is elsewhere, such as in the browser to sign in. */
+    fun <T> kept(cancel:Cancellation,work:()->T):T { TaskService.start(context,cancel);try { return work() } finally { TaskService.stop(context,cancel) } }
+    /** Open terminals, which need the on-device agent's server. */
+    val terminals=java.util.concurrent.atomic.AtomicInteger()
     /** The on-device agent's server uses memory, so it ends ten minutes after its last task. */
-    private val stopIdleAgent=Runnable { if(busy) idleAgent() else executor.execute { if(!busy) localAgent.stop() } }
+    private val stopIdleAgent=Runnable { if(busy || terminals.get()>0) idleAgent() else executor.execute { if(!busy) localAgent.stop() } }
     fun idleAgent() { main.removeCallbacks(stopIdleAgent);main.postDelayed(stopIdleAgent,TimeUnit.MINUTES.toMillis(10)) }
     fun backend(account:Account,cancel:Cancellation=Cancellation(),onSession:(String)->Unit={}):ChatBackend = when(account.provider) {
         Account.REMOTE_AGENT, Account.LOCAL_AGENT -> agent(account,cancel,onSession)
+        Account.CLAUDE_AGENT -> claude(cancel,onSession)
+        Account.CODEX_AGENT -> codex(cancel,onSession)
         "local" -> local
         "hermes" -> HermesBackend(onQuestion={ q ->
             ask(q.text,q.choices,q.secret,cancel,q.multiSelect)

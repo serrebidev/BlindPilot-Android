@@ -20,8 +20,15 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
+/** The agent programs that can be installed on this device, all from npm. */
+enum class AgentTool(val title: String, val command: String, val packageName: String, val account: String, val size: String) {
+    OPENCODE("OpenCode", "opencode", "@opencode/cli-linux-arm64-musl", Account.LOCAL_AGENT, "about 150 MB and uses about 400 MB"),
+    CLAUDE("Claude Code", "claude", "@anthropic-ai/claude-code-linux-arm64-musl", Account.CLAUDE_AGENT, "about 100 MB and uses about 350 MB"),
+    CODEX("Codex", "codex", "@openai/codex", Account.CODEX_AGENT, "about 150 MB and uses about 450 MB"),
+}
+
 /**
- * OpenCode on this device: an Alpine Linux folder run through PRoot, which ships in the APK because
+ * Coding agents on this device: an Alpine Linux folder run through PRoot, which ships in the APK because
  * Android runs programs only from there. PRoot is a compatibility layer, not a security sandbox.
  */
 class LocalAgent(private val context: Context) {
@@ -37,14 +44,16 @@ class LocalAgent(private val context: Context) {
     private val password = UUID.randomUUID().toString()
 
     /** The version is written last, so an interrupted setup is offered again. */
-    val installed get() = File(root, OPENCODE).isFile && version().isNotEmpty()
+    val installed get() = installed(AgentTool.OPENCODE)
+    fun installed(tool: AgentTool) = root.isDirectory && version(tool).isNotEmpty()
     val running get() = process?.isAlive == true
-    fun version(): String = File(directory, "version").takeIf { it.isFile }?.readText().orEmpty()
+    fun version(tool: AgentTool = AgentTool.OPENCODE): String = versionFile(tool).takeIf { it.isFile }?.readText().orEmpty()
+    private fun versionFile(tool: AgentTool) = File(directory, if (tool == AgentTool.OPENCODE) "version" else "${tool.command}.version")
 
-    /** Installs, or updates OpenCode and the Linux packages of an existing installation. */
-    @Synchronized fun setUp(cancellation: Cancellation, status: (String) -> Unit, progress: (Long, Long) -> Unit): String {
+    /** Installs [tool], or updates it and the Linux packages of an existing installation. */
+    @Synchronized fun setUp(cancellation: Cancellation, tool: AgentTool = AgentTool.OPENCODE, status: (String) -> Unit, progress: (Long, Long) -> Unit): String {
         check(directory.mkdirs() || directory.isDirectory)
-        require(directory.usableSpace > 1L shl 30) { "The agent needs 1 GB of free space for setup." }
+        require(directory.usableSpace > 1536L shl 20) { "The agent needs 1.5 GB of free space for setup." }
         listOf(home, workspace, File(directory, "tmp")).forEach { it.mkdirs() }
         val temporary = File(directory, "setup").apply { deleteTree(this); mkdirs() }
         try {
@@ -63,27 +72,36 @@ class LocalAgent(private val context: Context) {
                 // Renamed only when complete, so an interrupted setup never looks installed.
                 if (!fresh.renameTo(root)) throw IOException("Cannot move the Linux environment into place.")
             }
-            status("Downloading OpenCode")
-            val latest = JSONObject(text(OPENCODE_PACKAGE, cancellation))
+            status("Downloading ${tool.title}")
+            var latest = JSONObject(text("$NPM/${tool.packageName}/latest", cancellation))
             val version = latest.getString("version")
-            if (version != version() || !installed) {
-                require(version.startsWith("2.")) { "OpenCode $version needs a newer BlindPilot." }
+            if (version != version(tool) || !installed(tool)) {
+                require(tool != AgentTool.OPENCODE || version.startsWith("2.")) { "OpenCode $version needs a newer BlindPilot." }
+                // Codex publishes each platform as a version of the same package.
+                if (tool == AgentTool.CODEX) latest = JSONObject(text("$NPM/${tool.packageName}/$version-linux-arm64", cancellation))
                 val dist = latest.getJSONObject("dist")
-                val archive = File(temporary, "opencode.tgz")
+                val archive = File(temporary, "tool.tgz")
                 val sha = dist.getString("integrity").split(' ').first { it.startsWith("sha512-") }.removePrefix("sha512-")
                 download(dist.getString("tarball"), archive, "SHA-512", Base64.getDecoder().decode(sha), cancellation, progress)
                 system(cancellation, "/system/bin/tar", "xzf", archive.path, "-C", temporary.path)
-                stop()
-                val target = File(root, OPENCODE)
-                target.parentFile!!.mkdirs()
-                val binary = File(temporary, "package/bin/opencode")
-                if (!binary.setExecutable(true, true) || !binary.renameTo(target)) throw IOException("Cannot move OpenCode into place.")
+                if (tool == AgentTool.OPENCODE) stop()
+                val target = File(root, "usr/local/bin/${tool.command}").also { it.parentFile!!.mkdirs() }
+                if (tool == AgentTool.CODEX) {
+                    // Codex finds its helper programs beside its own folder.
+                    val home = File(root, "opt/codex").also { it.parentFile!!.mkdirs(); deleteTree(it) }
+                    if (!File(temporary, "package/vendor/aarch64-unknown-linux-musl").renameTo(home)) throw IOException("Cannot move Codex into place.")
+                    Files.deleteIfExists(target.toPath())
+                    Files.createSymbolicLink(target.toPath(), File("/opt/codex/bin/codex").toPath())
+                } else {
+                    val binary = File(temporary, if (tool == AgentTool.OPENCODE) "package/bin/opencode" else "package/claude")
+                    if (!binary.setExecutable(true, true) || !binary.renameTo(target)) throw IOException("Cannot move ${tool.title} into place.")
+                }
             }
             status("Installing Git and other tools")
             guest(cancellation, "apk add --no-progress -U -u git bash ripgrep curl ca-certificates libstdc++ libgcc openssh-client")
-            val reported = guest(cancellation, "opencode --version").trim().substringAfterLast('v')
-            File(directory, "version").writeText(version)
-            return reported
+            guest(cancellation, "${tool.command} --version")
+            versionFile(tool).writeText(version)
+            return version
         } finally { deleteTree(temporary) }
     }
 
@@ -115,6 +133,23 @@ class LocalAgent(private val context: Context) {
         if (!current.waitFor(3, TimeUnit.SECONDS)) current.destroyForcibly()
     }
 
+    /** Runs an installed tool in [folder]. Its messages arrive on standard output; its log goes to a file. */
+    fun start(tool: AgentTool, folder: String, arguments: List<String>, variables: Map<String, String> = emptyMap()): Process {
+        check(installed(tool)) { "${tool.title} is not set up. Open Menu, Coding agent, On this device." }
+        val place = folder.ifBlank { "/workspace" }
+        require(!place.startsWith("/workspace") || File(workspace, place.removePrefix("/workspace").trimStart('/')).isDirectory) { "The project folder $place no longer exists. Choose another in Menu, Coding agent, Project folder." }
+        return ProcessBuilder(command("exec \"\$0\" \"\$@\"", place) + tool.command + arguments).directory(directory)
+            .redirectError(errors(tool)).also { environment(it); it.environment().putAll(variables) }.start()
+    }
+    fun errors(tool: AgentTool) = File(directory, "${tool.command}.log")
+
+    /** Removes the program; its sign-in stays unless [LocalAgent.remove] deletes everything. */
+    @Synchronized fun remove(tool: AgentTool) {
+        versionFile(tool).delete()
+        Files.deleteIfExists(File(root, "usr/local/bin/${tool.command}").toPath())
+        if (tool == AgentTool.CODEX) deleteTree(File(root, "opt/codex"))
+    }
+
     @Synchronized fun remove() {
         stop()
         deleteTree(directory)
@@ -133,10 +168,10 @@ class LocalAgent(private val context: Context) {
         try { return unzip(input, target, cancellation) } catch (e: Exception) { deleteTree(target); throw e }
     }
 
-    private fun command(script: String): List<String> {
+    private fun command(script: String, folder: String = "/workspace"): List<String> {
         val libraries = context.applicationInfo.nativeLibraryDir
         return listOf("$libraries/libproot.so", "--kill-on-exit", "--link2symlink", "-0", "-r", root.path, "-b", "/dev", "-b", "/proc", "-b", "/sys",
-            "-b", "${home.path}:/root", "-b", "${workspace.path}:/workspace", "-w", "/workspace", "/bin/sh", "-c", script)
+            "-b", "${home.path}:/root", "-b", "${workspace.path}:/workspace", "-w", folder, "/bin/sh", "-c", script)
     }
     private fun environment(builder: ProcessBuilder) = builder.environment().apply {
         val libraries = context.applicationInfo.nativeLibraryDir
@@ -146,6 +181,9 @@ class LocalAgent(private val context: Context) {
         put("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         // Setup updates it, so the running copy must not replace itself.
         put("OPENCODE_DISABLE_AUTOUPDATE", "true"); put("OPENCODE_FLAGS", "todo")
+        put("DISABLE_AUTOUPDATER", "1"); put("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        // A project's own configuration can start programs without asking, and projects can come from anywhere.
+        put("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
     }
     private fun guest(cancellation: Cancellation, script: String) = run(ProcessBuilder(command(script)).also(::environment), cancellation)
     private fun system(cancellation: Cancellation, vararg command: String) = run(ProcessBuilder(*command), cancellation)
@@ -190,9 +228,8 @@ class LocalAgent(private val context: Context) {
     private fun hex(value: String) = ByteArray(value.length / 2) { value.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 
     companion object {
-        private const val OPENCODE = "usr/local/bin/opencode"
         private const val ALPINE = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64"
-        private const val OPENCODE_PACKAGE = "https://registry.npmjs.org/@opencode/cli-linux-arm64-musl/latest"
+        private const val NPM = "https://registry.npmjs.org"
 
         fun projectName(value: String): String = value.trim().also {
             require(it.isNotEmpty() && !it.startsWith(".") && it.none { c -> c in "/\\:*?\"<>|" || c.isISOControl() }) { "Enter a project name without slashes, colons, quotes, or a leading dot." }

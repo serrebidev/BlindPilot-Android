@@ -28,6 +28,7 @@
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/device_accessibility_service" />
         </service>
         <activity android:name=".schedule.ScheduleActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".agent.TerminalActivity" android:exported="false" android:windowSoftInputMode="adjustResize" android:label="Terminal" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode" />
         <activity android:name=".remote.RemoteActivity" android:exported="false" android:windowSoftInputMode="adjustResize" android:label="Remote conversations" />
         <receiver android:name=".schedule.ScheduleReceiver" android:exported="false">
             <intent-filter><action android:name="org.blindpilot.android.RUN_SCHEDULE" /></intent-filter>

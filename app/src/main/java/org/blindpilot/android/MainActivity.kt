@@ -266,6 +266,7 @@ class MainActivity : Activity() {
     private fun providerLabel(id: String) = when (id) {
         "hermes" -> "Remote Hermes"; "local" -> "On-device model"; "samsung" -> "Samsung Galaxy AI"
         Account.REMOTE_AGENT -> "Coding agent on a computer (OpenCode)"; Account.LOCAL_AGENT -> "Coding agent on this device (OpenCode)"
+        Account.CLAUDE_AGENT -> "Coding agent on this device (Claude Code)"; Account.CODEX_AGENT -> "Coding agent on this device (Codex)"
         else -> ProviderCatalog.find(id)?.label ?: id
     }
     private fun summary(row: MessageRow): String {
@@ -527,8 +528,11 @@ class MainActivity : Activity() {
                     override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                         super.onInitializeAccessibilityNodeInfo(host, info)
                         actions(position).take(ACTION_IDS.size).forEachIndexed { i, (label, _) -> info.addAction(AccessibilityNodeInfo.AccessibilityAction(ACTION_IDS[i], label)) }
+                        // This delegate replaces the list's own, which would report the click.
+                        if ((parent as? ListView)?.onItemClickListener != null) { info.isClickable = true; info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK) }
                     }
                     override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
+                        if (action == AccessibilityNodeInfo.ACTION_CLICK && parent is ListView) return parent.performItemClick(host, position, getItemId(position))
                         val chosen = actions(position).getOrNull(ACTION_IDS.indexOf(action)) ?: return super.performAccessibilityAction(host, action, args)
                         chosen.second()
                         return true
@@ -1144,7 +1148,7 @@ class MainActivity : Activity() {
     }
 
     private fun addAccount() {
-        val ids = ProviderCatalog.providers.map { it.id } + listOf(Account.REMOTE_AGENT, Account.LOCAL_AGENT, "hermes", "local", "samsung")
+        val ids = ProviderCatalog.providers.map { it.id } + listOf(Account.REMOTE_AGENT, Account.LOCAL_AGENT, Account.CLAUDE_AGENT, Account.CODEX_AGENT, "hermes", "local", "samsung")
         pick("Account type", ids.map(::providerLabel)) { index ->
             when (val id = ids[index]) {
                 "samsung" -> AlertDialog.Builder(this).setTitle("Samsung Galaxy AI").setMessage(SAMSUNG_PENDING).setPositiveButton("OK", null).show()
@@ -1152,6 +1156,8 @@ class MainActivity : Activity() {
                 "local" -> editAccount(Account(name = "On-device", provider = "local"))
                 Account.REMOTE_AGENT -> editAccount(Account(name = "OpenCode", provider = id))
                 Account.LOCAL_AGENT -> editAccount(Account(name = "On-device agent", provider = id))
+                Account.CLAUDE_AGENT -> editAccount(Account(name = "Claude Code", provider = id))
+                Account.CODEX_AGENT -> editAccount(Account(name = "Codex", provider = id))
                 else -> editAccount(ProviderCatalog.defaults(id))
             }
         }
@@ -2008,7 +2014,7 @@ class MainActivity : Activity() {
 
             Diagnostics: Menu, Diagnostics shows the app log: when BlindPilot started and each status change, with secrets removed. Messages are not logged, but conversation titles, which start as the first line of your first message, can appear. Copy puts the log on the clipboard; Clear empties it after you confirm. The log keeps at most 256 KB, newest entries kept.
 
-            Coding agent: Menu, Coding agent works with OpenCode 2, on a computer or on this device. For a computer, set OPENCODE_SERVER_PASSWORD there, run opencode serve --hostname 0.0.0.0 --port 4096, then add an account of the type Coding agent on a computer. For this device, open Menu, Coding agent, On this device; setup downloads Linux and OpenCode. Then connect a model provider under Model providers. Each chat is one session. The agent asks before it runs a command, changes a file, or uses a folder outside the project: Allow once, Always allow, or Deny. Denying ends the turn. The menu also has sessions, changed files in words, project files, commands, a shell command, agents such as plan and build, and MCP servers. The on-device agent runs with BlindPilot's own permissions, so read its requests.
+            Coding agent: Menu, Coding agent works with OpenCode 2, on a computer or on this device, and with Claude Code and Codex on this device. For a computer, set OPENCODE_SERVER_PASSWORD there, run opencode serve --hostname 0.0.0.0 --port 4096, then add an account of the type Coding agent on a computer. For this device, open Menu, Coding agent, On this device; setup downloads Linux and OpenCode. Then connect a model provider under Model providers. Each chat is one session. The agent asks before it runs a command, changes a file, or uses a folder outside the project: Allow once, Always allow, or Deny. Denying ends the turn. The menu also has sessions, changed files in words, project files, commands, a shell command, agents such as plan and build, and MCP servers. Opening a session that is still working follows it here; Stop ends the following, and Stop its work in the session's actions ends the work. Terminal opens a shell: type a command and choose Send. Output is read when it pauses, and Keys sends keys such as Tab. Open a web page the project serves asks for its port and opens your browser. Some model providers can sign in with the browser instead of a key. Install Claude Code or Codex under On this device, then choose Sign in. The on-device agent runs with BlindPilot's own permissions, so read its requests.
 
             Sending while a chat works: the message is queued and sent after the current answer. Preferences can change that to stop the answer and send, or not to send. If the answer fails or you stop it, queued messages are marked not sent; choose Resend on them.
 

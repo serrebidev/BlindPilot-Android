@@ -4,7 +4,7 @@ BlindPilot for Android is the native Kotlin port of [BlindPilot](https://github.
 
 The cloud providers it talks to (OpenRouter, OpenAI, Claude, Gemini, and the rest), and llama.cpp for on-device models, belong to their own projects. This app is a client and a shell around them.
 
-The coding agent features follow ideas from [And Code](https://github.com/yuga-hashimoto/and-code) (MIT). The agent is [OpenCode](https://github.com/anomalyco/opencode) (MIT). On-device, it runs in [Alpine Linux](https://alpinelinux.org); both are downloaded from their publishers when you set it up.
+The coding agent features follow ideas from [And Code](https://github.com/yuga-hashimoto/and-code) (MIT). The agent is [OpenCode](https://github.com/anomalyco/opencode) (MIT). On request, BlindPilot also downloads [Claude Code](https://code.claude.com), under Anthropic's own terms, and [Codex](https://github.com/openai/codex) (Apache-2.0). On-device, it runs in [Alpine Linux](https://alpinelinux.org); both are downloaded from their publishers when you set it up.
 
 The APK includes unmodified builds of these programs from [Termux](https://github.com/termux/termux-packages), except that PRoot looks for `libtalloc.so` instead of `libtalloc.so.2`. PRoot runs as a separate program.
 

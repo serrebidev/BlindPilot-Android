@@ -11,6 +11,8 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import okio.BufferedSink
 import org.blindpilot.android.core.*
 import org.json.JSONArray
@@ -23,7 +25,9 @@ import java.util.concurrent.TimeUnit
 data class AgentSession(val id: String, val title: String, val directory: String, val updated: Long, val running: Boolean, val parent: String)
 data class AgentFile(val path: String, val directory: Boolean)
 data class AgentChange(val file: String, val status: String, val additions: Int, val deletions: Int, val patch: String)
-data class AgentProvider(val id: String, val name: String, val connected: Boolean)
+/** One way to sign in to a provider in the browser; [form] holds the questions it needs answered first. */
+data class AgentSignIn(val id: String, val label: String, val form: JSONArray?)
+data class AgentProvider(val id: String, val name: String, val connected: Boolean, val takesKey: Boolean, val signIns: List<AgentSignIn>)
 data class McpServer(val name: String, val status: String, val error: String)
 
 /** A question the agent asks. The answer is null when nobody answers, which the backend treats as a refusal. */
@@ -111,18 +115,54 @@ class OpenCodeBackend(
         @Suppress("UNREACHABLE_CODE") ""
     }
     fun newSession(account: Account, cancellation: Cancellation): String = with(open(account, cancellation)) { create(null) }
+    /** Ends the work a session is doing now, whoever started it. */
+    fun interrupt(account: Account, sessionId: String, cancellation: Cancellation) = with(open(account, cancellation)) { send(request(url("api/session/$sessionId/interrupt")).post(EMPTY).build()) }
     fun rename(account: Account, sessionId: String, title: String, cancellation: Cancellation) = with(open(account, cancellation)) {
         send(request(url("api/session/$sessionId")).patch(JSONObject().put("title", title).toString().toRequestBody(JSON)).build())
     }
     fun delete(account: Account, sessionId: String, cancellation: Cancellation) = with(open(account, cancellation)) { send(request(url("api/session/$sessionId")).delete().build()) }
 
     fun providers(account: Account, cancellation: Cancellation): List<AgentProvider> = with(open(account, cancellation)) {
-        loaded { list("api/integration", *place()) }.filter { p -> p.optJSONArray("methods").objects().any { it.optString("type") == "key" } }
-            .map { AgentProvider(it.optString("id"), it.optString("name"), (it.optJSONArray("connections")?.length() ?: 0) > 0) }
+        loaded { list("api/integration", *place()) }.map { p ->
+            val methods = p.optJSONArray("methods").objects()
+            AgentProvider(p.optString("id"), p.optString("name"), (p.optJSONArray("connections")?.length() ?: 0) > 0, methods.any { it.optString("type") == "key" },
+                methods.filter { it.optString("type") == "oauth" }.map { AgentSignIn(it.optString("id"), it.text("label").ifBlank { "Sign in with the browser" }, it.optJSONArray("form")) })
+        }.filter { it.takesKey || it.signIns.isNotEmpty() }
             .sortedWith(compareBy({ !it.connected }, { it.name.lowercase() }))
     }
     fun connectProvider(account: Account, provider: String, key: String, cancellation: Cancellation) = with(open(account, cancellation)) {
         post("api/integration/$provider/connect/key", JSONObject().put("key", key))
+    }
+    /** Signs in to [provider] in the browser. [show] gets the page's address and what to do there. */
+    fun signIn(account: Account, provider: String, method: AgentSignIn, cancellation: Cancellation, show: (String, String) -> Unit): Unit = with(open(account, cancellation)) {
+        val answers = JSONObject()
+        check(method.form.objects().all { formField(it, answers) { q -> onQuestion(q).also { cancellation.check() } } }) { "Sign-in cancelled." }
+        val body = JSONObject().put("methodID", method.id)
+        if (answers.length() > 0) body.put("answer", answers)
+        val attempt = post("api/integration/$provider/connect/oauth", body).getJSONObject("data")
+        val path = "api/integration/$provider/connect/oauth/${attempt.getString("attemptID")}"
+        var complete = false
+        try {
+            show(attempt.getString("url"), attempt.text("instructions"))
+            // The page ends at an address on the server's own computer, which a browser on this device cannot open.
+            val paste = attempt.optBoolean("paste") && account.provider == Account.REMOTE_AGENT
+            if (attempt.optString("mode") == "code" || paste) {
+                val code = onQuestion(AgentQuestion(if (paste) "Sign in on the page that opened. It ends on a page that does not load. Copy that page's whole address and paste it here." else "Sign in on the page that opened, then paste the code it shows.\n${attempt.text("instructions")}", emptyList()))
+                cancellation.check()
+                check(!code.isNullOrBlank()) { "Sign-in cancelled." }
+                post("$path/complete", JSONObject().put("code", code.trim()))
+            }
+            while (true) {
+                cancellation.check()
+                val state = objectAt(path).getJSONObject("data")
+                when (state.optString("status")) {
+                    "complete" -> { complete = true; return }
+                    "failed" -> throw IllegalStateException(state.text("message").ifBlank { "Sign-in did not finish." })
+                    "expired" -> throw IllegalStateException("The sign-in page expired. Try again.")
+                }
+                Thread.sleep(1500)
+            }
+        } finally { if (!complete) runCatching { client.newCall(request(url(path)).delete().build()).execute().close() } }
     }
     fun disconnectProvider(account: Account, provider: String, cancellation: Cancellation) = with(open(account, cancellation)) {
         list("api/credential").filter { it.optString("integrationID") == provider }.forEach { send(request(url("api/credential/${it.optString("id")}")).delete().build()) }
@@ -136,6 +176,22 @@ class OpenCodeBackend(
     fun addMcp(account: Account, name: String, address: String, cancellation: Cancellation) = with(open(account, cancellation)) {
         val body = JSONObject().put("config", JSONObject().put("type", "remote").put("url", address))
         send(request(url("api/experimental/mcp", *place()).newBuilder().addPathSegment(name).build()).put(body.toString().toRequestBody(JSON)).build())
+    }
+
+    /** Opens a shell on the server. [onOutput] gets raw terminal text, [onEnd] one message when the shell or the connection ends. */
+    fun terminal(account: Account, cancellation: Cancellation, onOutput: (String) -> Unit, onEnd: (String) -> Unit): AgentTerminal = with(open(account, cancellation)) {
+        // A plain terminal: programs then print lines instead of drawing screens, which is what a screen reader can follow.
+        val body = JSONObject().put("title", "BlindPilot").put("env", JSONObject().put("TERM", "dumb").put("PAGER", "cat").put("GIT_PAGER", "cat").put("NO_COLOR", "1"))
+        val id = call(request(url("api/pty", *place())).post(once(body)).build()) { JSONObject(it.body!!.string()).getJSONObject("data").getString("id") }
+        val address = url("api/pty/$id", *place())
+        // Wide, so long lines are not cut into pieces.
+        runCatching { send(request(address).put(JSONObject().put("size", JSONObject().put("rows", 50).put("cols", 500)).toString().toRequestBody(JSON)).build()) }
+        val socket = client.newBuilder().pingInterval(30, TimeUnit.SECONDS).build().newWebSocket(request(address.newBuilder().addPathSegment("connect").addQueryParameter("cursor", "0").build()).build(), object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) = onOutput(text)
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null); onEnd("The shell ended.") }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = onEnd("The connection to the shell was lost. ${t.message.orEmpty()}".trim())
+        })
+        AgentTerminal(socket) { client.newCall(request(address).delete().build()).enqueue(IGNORE) }
     }
 
     private fun open(account: Account, cancellation: Cancellation) = Api(resolve(account, cancellation), cancellation)
@@ -203,12 +259,43 @@ class OpenCodeBackend(
         }
     }
 
+    /** Asks one field and stores its answer. False when the user cancels. */
+    private fun formField(field: JSONObject, answers: JSONObject, ask: (AgentQuestion) -> String?): Boolean {
+        val key = field.optString("key")
+        val shown = field.optJSONArray("when").objects().all { (answers.opt(it.optString("key"))?.toString() == it.opt("value")?.toString()) == (it.optString("op") == "eq") }
+        if (field.optBoolean("hidden") || !shown) return true
+        val text = listOf(field.text("title"), field.text("description"), field.text("url")).filter { it.isNotBlank() }.joinToString("\n").ifBlank { "The agent needs your answer." }
+        val options = field.optJSONArray("options").objects()
+        val labels = options.map { o -> o.optString("label") + o.text("description").let { if (it.isBlank()) "" else ": $it" } }
+        when (field.optString("type")) {
+            "external" -> return ask(AgentQuestion(text, listOf("Done"))) != null
+            "boolean" -> answers.put(key, (ask(AgentQuestion(text, listOf("Yes", "No"))) ?: return false) == "Yes")
+            "multiselect" -> {
+                val chosen = JSONArray(ask(AgentQuestion(text, labels, multiSelect = true)) ?: return false).strings()
+                answers.put(key, JSONArray(chosen.map { options[labels.indexOf(it)].optString("value") }))
+            }
+            else -> {
+                val own = "Type my own answer"
+                var value = ask(AgentQuestion(text, if (options.isEmpty()) emptyList() else labels + if (field.optBoolean("custom")) listOf(own) else emptyList())) ?: return false
+                val index = labels.indexOf(value)
+                if (index >= 0) value = options[index].optString("value")
+                else if (options.isNotEmpty() && value == own) value = ask(AgentQuestion(text, emptyList())) ?: return false
+                if (value.isNotBlank()) answers.put(key, when (field.optString("type")) {
+                    "integer" -> requireNotNull(value.trim().toLongOrNull()) { "The agent asked for a whole number." }
+                    "number" -> requireNotNull(value.trim().toDoubleOrNull()) { "The agent asked for a number." }
+                    else -> value
+                })
+            }
+        }
+        return true
+    }
+
     /** One prompt and everything the agent does until it is idle again. */
     private inner class Turn(val api: Api, val request: ChatRequest, val cancellation: Cancellation, val onEvent: (GenerationEvent) -> Unit) {
         private var session = request.account.sessionId
         private val answer = StringBuilder()
         private var promptId = ""
-        private var submitted = false
+        private var submitted = request.follow
         private var finished = false
         private var refused = false
         private var input = 0L
@@ -219,6 +306,7 @@ class OpenCodeBackend(
         private val answered = mutableSetOf<String>()
 
         fun run(): String {
+            if (request.follow) return watch { throw IllegalStateException("There is nothing to send while following a session.") }
             val message = request.messages.lastOrNull { it.role == "user" } ?: throw IOException("Write a message first.")
             val model = api.modelBody(request.profile.reasoningEffort)
             val fresh = session.isBlank()
@@ -228,18 +316,19 @@ class OpenCodeBackend(
                 if (request.account.agent.isNotBlank()) api.post("api/session/$session/agent", JSONObject().put("agent", request.account.agent))
             }
             // Optional: an older or newer server without this experimental address still answers.
-            if (request.profile.systemPrompt.isNotBlank()) try {
+            val instructions = if (request.account.provider == Account.LOCAL_AGENT) "$PROJECT_RULES\n\n${request.profile.systemPrompt}".trim() else request.profile.systemPrompt
+            if (instructions.isNotBlank()) try {
                 api.send(api.request(api.url("api/experimental/session/$session/instructions/entries/blindpilot"))
-                    .put(JSONObject().put("value", request.profile.systemPrompt).toString().toRequestBody(JSON)).build())
+                    .put(JSONObject().put("value", instructions).toString().toRequestBody(JSON)).build())
             } catch (_: AgentHttpException) { }
             cancellation.onCancel {
                 // Asynchronous: Stop is pressed on the main thread.
-                client.newCall(api.request(api.url("api/session/$session/interrupt")).post(EMPTY).build()).enqueue(object : Callback {
-                    override fun onFailure(call: Call, e: IOException) {}
-                    override fun onResponse(call: Call, response: Response) = response.close()
-                })
+                client.newCall(api.request(api.url("api/session/$session/interrupt")).post(EMPTY).build()).enqueue(IGNORE)
             }
-            val submit = { submit(message, if (fresh) handoff(request.messages.dropLast(1)) else "") }
+            return watch { submit(message, if (fresh) handoff(request.messages.dropLast(1)) else "") }
+        }
+
+        private fun watch(submit: () -> Unit): String {
             var failures = 0
             while (!finished) {
                 val before = answer.length
@@ -305,7 +394,7 @@ class OpenCodeBackend(
         private fun reconcile() {
             api.list("api/session/$session/permission").forEach(::permission)
             api.list("api/session/$session/form").forEach(::form)
-            if (api.objectAt("api/session/active").optJSONObject("data")?.has(session) == true) { onEvent(GenerationEvent(status = "Reconnected. The agent is still working.")); return }
+            if (api.objectAt("api/session/active").optJSONObject("data")?.has(session) == true) { onEvent(GenerationEvent(status = if (request.follow) "Following. The agent is working." else "Reconnected. The agent is still working.")); return }
             val idle = api.list("api/session/$session/message", "limit" to "1", "order" to "desc").firstOrNull { it.optString("type") == "idle" }
             if (idle?.optString("outcome") == "failed") throw IllegalStateException(errorText(idle))
             finished = true
@@ -376,14 +465,17 @@ class OpenCodeBackend(
             val path = "api/session/${data.optString("sessionID")}/permission/$id/reply"
             val always = "Always allow " + (data.optJSONArray("save").strings().joinToString().ifBlank { "this" })
             var decision = "reject"
+            var answer = !request.follow
             try {
                 val value = ask(AgentQuestion(permissionText(data), listOf("Allow once", always, "Deny")))
                 decision = when (value) { "Allow once" -> "once"; always -> "always"; else -> "reject" }
+                // Someone else is at the computer while this device only follows: closing the question leaves it to them.
+                answer = value != null || !request.follow
             } finally {
                 // A timed-out or failed question must not leave the agent waiting for ever.
-                if (!cancellation.cancelled) reply { api.post(path, JSONObject().put("decision", decision)) }
+                if (!cancellation.cancelled && answer) reply { api.post(path, JSONObject().put("decision", decision)) }
             }
-            if (decision == "reject") refused = true
+            if (answer && decision == "reject") refused = true
         }
 
         private fun form(form: JSONObject) {
@@ -393,43 +485,12 @@ class OpenCodeBackend(
             val answers = JSONObject()
             var complete = false
             try {
-                complete = form.optJSONArray("fields").objects().all { field -> formField(field, answers) }
+                complete = form.optJSONArray("fields").objects().all { field -> formField(field, answers, ::ask) }
             } finally {
-                if (!cancellation.cancelled) reply {
+                if (!cancellation.cancelled && (complete || !request.follow)) reply {
                     if (complete) api.post("$path/reply", JSONObject().put("answer", answers)) else api.send(api.request(api.url(path)).delete().build())
                 }
             }
-        }
-
-        /** Asks one field and stores its answer. False when the user cancels. */
-        private fun formField(field: JSONObject, answers: JSONObject): Boolean {
-            val key = field.optString("key")
-            val shown = field.optJSONArray("when").objects().all { (answers.opt(it.optString("key"))?.toString() == it.opt("value")?.toString()) == (it.optString("op") == "eq") }
-            if (field.optBoolean("hidden") || !shown) return true
-            val text = listOf(field.text("title"), field.text("description"), field.text("url")).filter { it.isNotBlank() }.joinToString("\n").ifBlank { "The agent needs your answer." }
-            val options = field.optJSONArray("options").objects()
-            val labels = options.map { o -> o.optString("label") + o.text("description").let { if (it.isBlank()) "" else ": $it" } }
-            when (field.optString("type")) {
-                "external" -> return ask(AgentQuestion(text, listOf("Done"))) != null
-                "boolean" -> answers.put(key, (ask(AgentQuestion(text, listOf("Yes", "No"))) ?: return false) == "Yes")
-                "multiselect" -> {
-                    val chosen = JSONArray(ask(AgentQuestion(text, labels, multiSelect = true)) ?: return false).strings()
-                    answers.put(key, JSONArray(chosen.map { options[labels.indexOf(it)].optString("value") }))
-                }
-                else -> {
-                    val own = "Type my own answer"
-                    var value = ask(AgentQuestion(text, if (options.isEmpty()) emptyList() else labels + if (field.optBoolean("custom")) listOf(own) else emptyList())) ?: return false
-                    val index = labels.indexOf(value)
-                    if (index >= 0) value = options[index].optString("value")
-                    else if (options.isNotEmpty() && value == own) value = ask(AgentQuestion(text, emptyList())) ?: return false
-                    if (value.isNotBlank()) answers.put(key, when (field.optString("type")) {
-                        "integer" -> requireNotNull(value.trim().toLongOrNull()) { "The agent asked for a whole number." }
-                        "number" -> requireNotNull(value.trim().toDoubleOrNull()) { "The agent asked for a number." }
-                        else -> value
-                    })
-                }
-            }
-            return true
         }
 
         private fun saved(): String = api.list("api/session/$session/message", "limit" to "200", "order" to "desc")
@@ -439,7 +500,13 @@ class OpenCodeBackend(
 
     companion object {
         private val JSON = "application/json; charset=utf-8".toMediaType()
+        /** On this device a project's settings are not loaded, and the agent would miss its instruction files with them. */
+        internal const val PROJECT_RULES = "If the project folder has an AGENTS.md or CLAUDE.md file, read it before you work on the project."
         private val EMPTY = "{}".toRequestBody(JSON)
+        private val IGNORE = object : Callback {
+            override fun onFailure(call: Call, e: IOException) {}
+            override fun onResponse(call: Call, response: Response) = response.close()
+        }
         /** OkHttp repeats a request after a lost connection unless its body can be written only once. */
         private fun once(json: JSONObject): RequestBody {
             val text = json.toString().toRequestBody(JSON)
@@ -510,10 +577,10 @@ class OpenCodeBackend(
             return lines.joinToString("\n")
         }
 
-        private fun toolInput(name: String, input: JSONObject): String {
+        internal fun toolInput(name: String, input: JSONObject): String {
             input.optJSONArray("todos")?.let { todos -> return todos.objects().joinToString("\n") { "${it.text("status").replace('_', ' ')}: ${it.text("content")}" } }
             if (name == "question") return ""
-            return listOf("description", "command", "path", "filePath", "pattern", "url", "query").mapNotNull { input.text(it).ifBlank { null } }.distinct().joinToString("\n")
+            return listOf("description", "command", "path", "filePath", "file_path", "pattern", "url", "query").mapNotNull { input.text(it).ifBlank { null } }.distinct().joinToString("\n")
         }
         private fun errorText(json: JSONObject) = json.optJSONObject("error")?.text("message").orEmpty().ifBlank { "The agent stopped with an error." }.take(800)
         private fun assistantText(row: JSONObject) = row.optJSONArray("content").objects().filter { it.optString("type") == "text" }.joinToString("\n\n") { it.text("text").trim() }
@@ -536,10 +603,16 @@ class OpenCodeBackend(
             }
             return messages
         }
-
-        private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull(::optJSONObject)
-        private fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else (0 until length()).map(::optString)
-        /** org.json turns a JSON null into the word null. */
-        private fun JSONObject.text(key: String): String = if (isNull(key)) "" else optString(key)
     }
 }
+
+/** An open shell. Sending is safe from any thread. */
+class AgentTerminal(private val socket: WebSocket, private val end: () -> Unit) {
+    fun send(text: String): Boolean = socket.send(text)
+    fun close() { socket.close(1000, null); end() }
+}
+
+internal fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull(::optJSONObject)
+internal fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else (0 until length()).map(::optString)
+/** org.json turns a JSON null into the word null. */
+internal fun JSONObject.text(key: String): String = if (isNull(key)) "" else optString(key)

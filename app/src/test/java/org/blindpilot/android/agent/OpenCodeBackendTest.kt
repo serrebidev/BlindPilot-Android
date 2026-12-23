@@ -160,4 +160,42 @@ class OpenCodeBackendTest {
             assertThrows(host, IllegalArgumentException::class.java) { OpenCodeBackend.endpoint(host, true) }
         for (host in listOf("pc", "pc.local", "pc.tail1.ts.net", "100.64.0.1", "10.0.0.1", "172.16.0.1")) assertTrue(host, OpenCodeBackend.isPrivateHost(host))
     }
+
+    private fun follow(answer: String?): String {
+        streams += stream(permission, event("session.text.delta", """{"sessionID":"ses_1","delta":"Done"}"""), done)
+        answers["GET /api/session/active"] = """{"data":{"ses_1":{}}}"""
+        return OpenCodeBackend(onQuestion = { answer }, reconnectDelayMs = 0).generate(ChatRequest(account("ses_1"), Profile(), emptyList(), follow = true), Cancellation()) {}
+    }
+
+    @Test fun followingSendsNothingAndLeavesAnUnansweredQuestionOpen() {
+        assertEquals("Done", follow(null))
+        assertTrue(calls.toString(), calls.none { it.first.startsWith("POST") })
+    }
+
+    @Test fun aQuestionCanBeAnsweredWhileFollowing() {
+        follow("Allow once")
+        assertEquals("once", JSONObject(body("POST /api/session/ses_1/permission/per_1/reply")).getString("decision"))
+    }
+
+    @Test fun browserSignInAsksItsFormAndSendsThePastedAddress() {
+        answers["GET /api/integration"] = """{"data":[{"id":"p","name":"P","methods":[{"id":"m","type":"oauth","label":"Browser","form":[{"key":"kind","type":"string","title":"Kind?","options":[{"value":"x","label":"X"}]}]}]},{"id":"none","name":"None","methods":[{"type":"env"}]}]}"""
+        answers["POST /api/integration/p/connect/oauth"] = """{"data":{"attemptID":"con_1","url":"https://example.com/a","instructions":"Go","mode":"auto","paste":true}}"""
+        answers["GET /api/integration/p/connect/oauth/con_1"] = """{"data":{"status":"complete"}}"""
+        val backend = OpenCodeBackend(onQuestion = { if (it.choices.isEmpty()) " http://127.0.0.1:1/cb?code=1 " else "X" })
+        val provider = backend.providers(account(), Cancellation()).single()
+        assertFalse(provider.takesKey)
+        var shown = ""
+        backend.signIn(account(), "p", provider.signIns.single(), Cancellation()) { url, _ -> shown = url }
+        assertEquals("https://example.com/a", shown)
+        assertEquals("x", JSONObject(body("POST /api/integration/p/connect/oauth")).getJSONObject("answer").getString("kind"))
+        assertEquals("http://127.0.0.1:1/cb?code=1", JSONObject(body("POST /api/integration/p/connect/oauth/con_1/complete")).getString("code"))
+        assertTrue(calls.none { it.first.startsWith("DELETE") })
+    }
+
+    @Test fun aFailedBrowserSignInIsReportedAndRemoved() {
+        answers["POST /api/integration/p/connect/oauth"] = """{"data":{"attemptID":"con_1","url":"https://example.com/a","mode":"auto"}}"""
+        answers["GET /api/integration/p/connect/oauth/con_1"] = """{"data":{"status":"failed","message":"Denied"}}"""
+        assertEquals("Denied", assertThrows(IllegalStateException::class.java) { OpenCodeBackend().signIn(account(), "p", AgentSignIn("m", "Browser", null), Cancellation()) { _, _ -> } }.message)
+        assertEquals("DELETE /api/integration/p/connect/oauth/con_1", calls.last().first)
+    }
 }

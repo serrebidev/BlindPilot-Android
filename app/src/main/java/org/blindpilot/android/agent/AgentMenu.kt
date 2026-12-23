@@ -1,5 +1,6 @@
 package org.blindpilot.android.agent
 
+import android.content.Intent
 import android.net.Uri
 import android.text.InputType
 import android.view.View
@@ -9,6 +10,7 @@ import org.blindpilot.android.ChatController
 import org.blindpilot.android.MainActivity
 import org.blindpilot.android.core.Account
 import org.blindpilot.android.core.Cancellation
+import org.blindpilot.android.core.ChatRequest
 import java.text.DateFormat
 import java.util.Date
 
@@ -19,24 +21,35 @@ class AgentMenu(private val main: MainActivity) {
 
     /** The saved account, without a model chosen for one conversation. */
     private fun account(): Account? { main.reloadAccounts(); return main.currentAccount()?.takeIf { it.isAgent }?.let { a -> main.store.accounts().find { it.id == a.id } } }
+    /** Files, changes and the terminal come from the OpenCode server, also for the other agents on this device. */
+    private fun server(account: Account) = if (account.isOpenCode) account else account.copy(provider = Account.LOCAL_AGENT)
     private fun work(label: String, account: Account, operation: (OpenCodeBackend, Cancellation) -> String) = main.task(label) { cancel ->
-        try { operation(controller.agent(account, cancel), cancel) } finally { if (account.provider == Account.LOCAL_AGENT) controller.idleAgent() }
+        try { controller.kept(cancel) { operation(controller.agent(account, cancel), cancel) } } finally { if (account.provider == Account.LOCAL_AGENT) controller.idleAgent() }
     }
 
     fun show() {
         val account = account()
         val entries = mutableListOf<Pair<String, () -> Unit>>()
-        if (account != null) entries += listOf<Pair<String, () -> Unit>>(
-            "Sessions" to { sessions(account) },
-            "Project folder: ${account.directory.ifBlank { "server default" }}" to { folder(account) },
-            "Changed files" to { changes(account) },
-            "Browse project files" to { files(account, "") },
-            "Commands" to { commands(account) },
-            "Run a shell command" to { shell(account) },
-            "Agent: ${account.agent.ifBlank { "server default" }}" to { agents(account) },
-            "Model providers" to { providers(account) },
-            "MCP servers" to { mcp(account) },
-        )
+        if (account != null) {
+            if (account.isOpenCode) entries += "Sessions" to { sessions(account) } else {
+                entries += "Sign in" to { signIn(account) }
+                entries += "Sign out" to { signOut(account) }
+            }
+            entries += listOf<Pair<String, () -> Unit>>(
+                "Project folder: ${account.directory.ifBlank { "server default" }}" to { folder(account) },
+                "Changed files" to { changes(server(account)) },
+                "Browse project files" to { files(server(account), "") },
+                "Terminal" to { main.startActivity(Intent(main, TerminalActivity::class.java).putExtra(TerminalActivity.EXTRA_ACCOUNT, account.id)) },
+                "Open a web page the project serves" to { preview(account) },
+            )
+            if (account.isOpenCode) entries += listOf<Pair<String, () -> Unit>>(
+                "Commands" to { commands(account) },
+                "Run a shell command" to { shell(account) },
+                "Agent: ${account.agent.ifBlank { "server default" }}" to { agents(account) },
+                "Model providers" to { providers(account) },
+                "MCP servers" to { mcp(account) },
+            )
+        }
         entries += "On this device" to ::device
         main.pick(if (account == null) "Coding agent. Choose a coding agent account for more" else "Coding agent, ${account.name}", entries.map { it.first }) { entries[it].second() }
     }
@@ -53,12 +66,14 @@ class AgentMenu(private val main: MainActivity) {
         if (remote) fields += listOf(
             TextView(main).apply { text = "On the computer, set OPENCODE_SERVER_PASSWORD and run: opencode serve --hostname 0.0.0.0 --port 4096. OpenCode 2 is required." },
             main.labeled("Server address, for example http://192.168.1.10:4096", address), http, main.labeled("User name", user), main.labeled("Password", password))
+        val key = !account.isOpenCode && account.provider == Account.CLAUDE_AGENT
+        if (key) fields += main.labeled("Anthropic API key, optional. Leave it empty to use Menu, Coding agent, Sign in", password)
         fields += listOf(main.labeled(if (remote) "Project folder on the computer, optional" else "Project folder, optional. /workspace holds your projects", folder), ask)
         main.form(if (isNew) "Add coding agent account" else "Edit ${account.name}", fields) {
             if (nameText().isBlank()) return@form "Enter an account name."
             val updated = account.copy(name = nameText().trim(), directory = folder.text.toString().trim(), askFirst = ask.isChecked, allowHttp = http.isChecked,
                 baseUrl = if (remote) OpenCodeBackend.endpoint(address.text.toString(), http.isChecked).toString().trimEnd('/') else "",
-                username = if (remote) user.text.toString().trim() else "", apiKey = if (remote) password.text.toString() else "")
+                username = if (remote) user.text.toString().trim() else "", apiKey = if (remote || key) password.text.toString().trim() else "")
             if (remote && updated.apiKey.isEmpty()) return@form "Enter the server password. A server without one lets anyone on the network run commands on that computer."
             save(updated)
             null
@@ -72,6 +87,7 @@ class AgentMenu(private val main: MainActivity) {
             val labels = sessions.map { s -> s.title + (if (s.running) ", working" else "") + (if (s.parent.isEmpty()) "" else ", subagent") + ", ${s.directory.substringAfterLast('/').substringAfterLast('\\')}, ${date.format(Date(s.updated))}" }
             main.searchList("Agent sessions", labels, "New session" to main::newChat, actions = { i -> listOf<Pair<String, () -> Unit>>(
                 "Open" to { open(account, sessions[i]) },
+                "Stop its work" to { if (!sessions[i].running) main.say("This session is not working.") else main.confirm("Stop what ${sessions[i].title} is doing now? Completed actions are not undone.") { work("Stopping", account) { a, c -> a.interrupt(account, sessions[i].id, c); "The agent was stopped" } } },
                 "Rename" to { main.textPrompt("Session title", sessions[i].title) { title -> work("Renaming", account) { a, c -> a.rename(account, sessions[i].id, title, c); "Session renamed" } } },
                 "Delete" to { main.confirm("Delete ${sessions[i].title} from the server? This cannot be undone. Changed files stay changed.") { work("Deleting", account) { a, c -> a.delete(account, sessions[i].id, c); "Session deleted" } } },
             ) }) { open(account, sessions[it]) }
@@ -80,7 +96,8 @@ class AgentMenu(private val main: MainActivity) {
     }
 
     private fun open(account: Account, session: AgentSession): Unit = work("Loading session history", account) { agent, cancel ->
-        val history = agent.history(account, session.id, cancel)
+        // The answer in progress arrives whole when it ends, so its first part is not stored.
+        val history = agent.history(account, session.id, cancel).let { if (session.running) it.dropLastWhile { m -> m.role == "assistant" } else it }
         main.ui {
             main.store.saveAccount(account.copy(directory = session.directory))
             val id = main.store.newConversation(session.title.take(60), account.id, main.currentProfile().id)
@@ -88,8 +105,9 @@ class AgentMenu(private val main: MainActivity) {
             controller.setAgentSession(id, account, session.id)
             main.reloadAccounts()
             main.openConversation(id)
+            if (session.running) controller.send(id, ChatRequest(main.store.accounts().first { it.id == account.id }, main.currentProfile(), emptyList(), follow = true), deviceActions = false, saveUser = false)
         }
-        "Session opened with ${history.size} messages" + if (session.running) ". It is still working; a message you send joins that work" else ""
+        "Session opened with ${history.size} messages" + if (session.running) ". It is still working, and its answer appears here. Stop ends the following, not the work" else ""
     }
 
     private fun folder(account: Account) {
@@ -97,7 +115,7 @@ class AgentMenu(private val main: MainActivity) {
         fun choose(folders: List<String>) = main.pick("Project folder for new chats", folders + "Enter a folder" + "Server default") { i ->
             when (i) { folders.size -> main.textPrompt("Folder path", account.directory, ::use); folders.size + 1 -> use(""); else -> use(folders[i]) }
         }
-        if (account.provider == Account.LOCAL_AGENT) choose(local.projects().map { "/workspace/$it" })
+        if (account.provider != Account.REMOTE_AGENT) choose(local.projects().map { "/workspace/$it" })
         else work("Loading projects", account) { agent, cancel -> val found = agent.projects(account, cancel); main.ui { choose(found) }; "${found.size} projects" }
     }
 
@@ -156,18 +174,61 @@ class AgentMenu(private val main: MainActivity) {
         val providers = agent.providers(account, cancel)
         main.ui { main.searchList("Model providers", providers.map { it.name + if (it.connected) ", connected" else "" }) { i ->
             val provider = providers[i]
+            val ways = provider.signIns.map { it.label to { browserSignIn(account, provider, it) } } + if (provider.takesKey) listOf("API key" to { providerKey(account, provider) }) else emptyList()
             if (provider.connected) main.confirm("Disconnect ${provider.name}? Its key is removed from the agent.") { work("Disconnecting", account) { a, c -> a.disconnectProvider(account, provider.id, c); "${provider.name} disconnected" } }
-            else {
-                val key = main.input("", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-                main.form("Connect ${provider.name}", listOf(TextView(main).apply { text = "The key is sent to the agent, which stores it. BlindPilot does not keep a copy." }, main.labeled("API key", key))) {
-                    val value = key.text.toString().trim()
-                    if (value.isEmpty()) return@form "Enter the API key."
-                    work("Connecting ${provider.name}", account) { a, c -> a.connectProvider(account, provider.id, value, c); "${provider.name} connected. Choose a model with the Model button." }
-                    null
-                }
-            }
+            else if (ways.size == 1) ways[0].second() else main.pick("Connect ${provider.name}", ways.map { it.first }) { ways[it].second() }
         } }
         "${providers.count { it.connected }} of ${providers.size} providers connected"
+    }
+
+    private fun providerKey(account: Account, provider: AgentProvider) = keyForm("Connect ${provider.name}") { value ->
+        work("Connecting ${provider.name}", account) { a, c -> a.connectProvider(account, provider.id, value, c); "${provider.name} connected. Choose a model with the Model button." }
+    }
+    private fun keyForm(title: String, use: (String) -> Unit) {
+        val key = main.input("", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        main.form(title, listOf(TextView(main).apply { text = "The key is sent to the agent, which stores it. BlindPilot does not keep a copy." }, main.labeled("API key", key))) {
+            val value = key.text.toString().trim()
+            if (value.isEmpty()) return@form "Enter the API key."
+            use(value)
+            null
+        }
+    }
+    private fun browserSignIn(account: Account, provider: AgentProvider, method: AgentSignIn): Unit = work("Signing in to ${provider.name}. Choose Stop to cancel.", account) { agent, cancel ->
+        agent.signIn(account, provider.id, method, cancel) { url, instructions -> browse(url, cancel, instructions) }
+        "${provider.name} connected. Choose a model with the Model button."
+    }
+    /** Opens a sign-in page and waits until the user comes back, so nothing opens on top of it. Instructions such as a code to enter stay readable here. */
+    private fun browse(url: String, cancel: Cancellation, instructions: String = "") {
+        require(url.startsWith("https://")) { "The sign-in page is not secure." }
+        main.ui {
+            if (instructions.isNotBlank()) { main.readText("Sign-in", "$instructions\n\nThe page is $url"); main.say(instructions) }
+            openPage(url)
+        }
+        val opened = System.nanoTime() + 5_000_000_000
+        while (controller.foreground && System.nanoTime() < opened) { cancel.check(); Thread.sleep(100) }
+        while (!controller.foreground) { cancel.check(); Thread.sleep(200) }
+    }
+    private fun openPage(url: String) = try { main.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: android.content.ActivityNotFoundException) { main.say("No browser is installed.") }
+
+    private fun signIn(account: Account) {
+        val claude = account.provider == Account.CLAUDE_AGENT
+        if (claude) main.task("Signing in to Claude. Choose Stop to cancel.") { cancel -> controller.kept(cancel) {
+            controller.claude(cancel).signIn(cancel, { browse(it, cancel) }) { controller.ask("Sign in on the page that opened. Then paste the code it shows here.", emptyList(), false, cancel) }
+            "Signed in to Claude"
+        } } else {
+            fun start(key: String) = main.task("Signing in to Codex. Choose Stop to cancel.") { cancel -> controller.kept(cancel) { controller.codex(cancel).signIn(key, cancel) { browse(it, cancel) }; "Signed in to Codex" } }
+            main.pick("Sign in to Codex", listOf("ChatGPT account, in the browser", "OpenAI API key")) { if (it == 0) start("") else keyForm("OpenAI API key", ::start) }
+        }
+    }
+    private fun signOut(account: Account) = main.confirm("Sign out of ${account.name} on this device?") {
+        main.task("Signing out") { cancel -> if (account.provider == Account.CLAUDE_AGENT) controller.claude(cancel).signOut() else controller.codex(cancel).signOut(cancel); "Signed out" }
+    }
+
+    private fun preview(account: Account) = main.textPrompt("Port of the web page, for example 3000", "") { value ->
+        val port = value.toIntOrNull()?.takeIf { it in 1..65535 }
+        requireNotNull(port) { "Enter a port number from 1 to 65535." }
+        val host = if (account.provider == Account.REMOTE_AGENT) requireNotNull(Uri.parse(account.baseUrl).host) { "This account has no address." } else "127.0.0.1"
+        openPage("http://$host:$port/")
     }
 
     private fun mcp(account: Account): Unit = work("Loading MCP servers", account) { agent, cancel ->
@@ -194,30 +255,42 @@ class AgentMenu(private val main: MainActivity) {
 
     private fun device() {
         if (!local.installed) return main.confirm("Set up OpenCode on this device? It downloads about 150 MB and uses about 400 MB: Alpine Linux and OpenCode, checked against their published checksums, and Linux packages such as Git. " +
-            "The agent runs with BlindPilot's own permissions, so it could read BlindPilot's saved data. It asks before it runs commands or changes files; read each request.", ::setUp)
+            "The agent runs with BlindPilot's own permissions, so it could read BlindPilot's saved data. It asks before it runs commands or changes files; read each request.") { setUp() }
         val actions = listOf<Pair<String, () -> Unit>>(
-            "Use this agent" to ::use,
+            "Use this agent" to { use() },
             "Projects" to ::projects,
-            "Update OpenCode and Linux packages" to ::setUp,
+            "Update OpenCode and Linux packages" to { setUp() },
+            "Claude Code, ${local.version(AgentTool.CLAUDE).ifEmpty { "not installed" }}" to { tool(AgentTool.CLAUDE) },
+            "Codex, ${local.version(AgentTool.CODEX).ifEmpty { "not installed" }}" to { tool(AgentTool.CODEX) },
             "Stop the server" to { main.task("Stopping the agent's server") { local.stop(); "Agent server stopped" } },
-            "Delete the agent and all its projects" to { main.confirm("Delete OpenCode, its sign-ins, its sessions, and every project in its workspace from this device? This cannot be undone. Export projects you want to keep first.") {
+            "Delete the agent and all its projects" to { main.confirm("Delete OpenCode, Claude Code, Codex, their sign-ins, their sessions, and every project in its workspace from this device? This cannot be undone. Export projects you want to keep first.") {
                 if (controller.busy) main.say("Stop running tasks first.") else main.task("Deleting the on-device agent") { local.remove(); "On-device agent deleted" }
             } },
         )
         main.pick("On-device agent, OpenCode ${local.version()}, ${if (local.running) "running" else "stopped"}", actions.map { it.first }) { actions[it].second() }
     }
 
-    private fun setUp() {
+    private fun tool(tool: AgentTool) {
+        if (!local.installed(tool)) return main.confirm("Install ${tool.title} on this device? It downloads ${tool.size}. It needs an account or API key of its own.") { setUp(tool) }
+        main.pick("${tool.title} ${local.version(tool)}", listOf("Use this agent", "Update", "Remove")) { when (it) {
+            0 -> use(tool)
+            1 -> setUp(tool)
+            else -> main.confirm("Remove ${tool.title} from this device? Your projects and its sign-in stay.") { if (controller.busy) main.say("Stop running tasks first.") else main.task("Removing ${tool.title}") { local.remove(tool); "${tool.title} removed" } }
+        } }
+    }
+
+    private fun setUp(tool: AgentTool = AgentTool.OPENCODE) {
         if (controller.runningChats().isNotEmpty()) return main.say("Wait for the running chats to finish first.")
         main.task("Setting up the on-device agent. Choose Stop to cancel.") { cancel ->
-            val version = local.setUp(cancel, main::say, main.progress("Downloading"))
-            main.ui(::use)
-            "OpenCode $version is ready on this device. Next, choose Coding agent, Model providers to connect one, or the Model button to pick a model."
+            val version = controller.kept(cancel) { local.setUp(cancel, tool, main::say, main.progress("Downloading")) }
+            main.ui { use(tool) }
+            if (tool == AgentTool.OPENCODE) "OpenCode $version is ready on this device. Next, choose Coding agent, Model providers to connect one, or the Model button to pick a model."
+            else "${tool.title} $version is ready on this device. Next, choose Coding agent, Sign in."
         }
     }
 
-    private fun use() {
-        val account = main.store.accounts().find { it.provider == Account.LOCAL_AGENT } ?: Account(name = "On-device agent", provider = Account.LOCAL_AGENT).also(main.store::saveAccount)
+    private fun use(tool: AgentTool = AgentTool.OPENCODE) {
+        val account = main.store.accounts().find { it.provider == tool.account } ?: Account(name = if (tool == AgentTool.OPENCODE) "On-device agent" else tool.title, provider = tool.account).also(main.store::saveAccount)
         main.useAccount(account)
     }
 
@@ -229,7 +302,7 @@ class AgentMenu(private val main: MainActivity) {
                 projects.size + 1 -> main.pickProjectArchive()
                 else -> main.pick(projects[i], listOf("Use for new chats", "Export as ZIP", "Delete")) { action ->
                     when (action) {
-                        0 -> { use(); account()?.let { main.store.saveAccount(it.copy(directory = "/workspace/${projects[i]}")); main.reloadAccounts(); main.say("New chats work in ${projects[i]}") } }
+                        0 -> { if (account()?.takeIf { it.provider != Account.REMOTE_AGENT } == null) use(); account()?.let { main.store.saveAccount(it.copy(directory = "/workspace/${projects[i]}")); main.reloadAccounts(); main.say("New chats work in ${projects[i]}") } }
                         1 -> main.saveProjectArchive(projects[i])
                         else -> main.confirm("Delete the project ${projects[i]} and all its files? This cannot be undone.") { main.task("Deleting ${projects[i]}") { local.deleteProject(projects[i]); "${projects[i]} deleted" } }
                     }
