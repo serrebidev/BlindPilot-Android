@@ -36,3 +36,20 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test.uiautomator:uiautomator:2.4.0")
 }
+
+// Robolectric downloads Android itself while the tests start, without a retry, and every test class fails when that
+// download does. Gradle fetches it instead: it tries again, and the runners keep its cache.
+// The versions belong to the Robolectric version and the sdk of the tests: change them together.
+val robolectricAndroid = listOf("15-robolectric-13954326-i7", "9-robolectric-4913185-2-i7").map { version ->
+    // Apart, or Gradle would keep only the newest.
+    configurations.detachedConfiguration(dependencies.create("org.robolectric:android-all-instrumented:$version")).apply { isTransitive = false }
+}
+val robolectricFiles = tasks.register<Sync>("robolectricFiles") {
+    from(robolectricAndroid)
+    into(layout.buildDirectory.dir("robolectric"))
+}
+tasks.withType<Test>().configureEach {
+    dependsOn(robolectricFiles)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("robolectric").get().asFile.path)
+}
