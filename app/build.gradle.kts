@@ -7,14 +7,16 @@ android {
         applicationId = "org.blindpilot.android"
         minSdk = 28
         targetSdk = 37
-        versionCode = 13
-        versionName = "0.9.0"
+        versionCode = 14
+        versionName = "0.10.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }
     }
     ndkVersion = "27.3.13750724"
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "4.1.2" } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
+    // PRoot is a program, and Android runs programs only from the extracted library folder.
+    packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += "**/libproot*.so" } }
     testOptions { unitTests.isIncludeAndroidResources = true }
     // English-only first release; ChromeOS is not a target.
     lint { disable += setOf("SetTextI18n", "ChromeOsAbiSupport") }

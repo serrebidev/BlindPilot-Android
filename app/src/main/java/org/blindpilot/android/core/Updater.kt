@@ -22,7 +22,7 @@ data class Release(val version: String, val notes: String, val apkUrl: String, v
  * Every release is signed with the same key, so the update keeps saved accounts.
  */
 class Updater(
-    private val client: OkHttpClient = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build(),
+    private val client: OkHttpClient = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).followSslRedirects(false).build(),
     private val api: String = "https://git.serrebiradio.com/api/v1/repos/serrebi/BlindPilot-Android/releases/latest",
 ) {
     /** The latest release when it is newer than [current], else null. */
@@ -71,7 +71,9 @@ class Updater(
 
     private fun fetch(url: String, cancellation: Cancellation): okhttp3.Response {
         cancellation.check()
-        val call = client.newCall(Request.Builder().url(url).build())
+        val request = Request.Builder().url(url).build()
+        require(request.isHttps || request.url.host in setOf("localhost", "127.0.0.1")) { "Updates are downloaded only over HTTPS." }
+        val call = client.newCall(request)
         cancellation.onCancel(call::cancel)
         val response = call.execute()
         if (!response.isSuccessful) { response.close(); throw IOException("Download failed with HTTP ${response.code}.") }

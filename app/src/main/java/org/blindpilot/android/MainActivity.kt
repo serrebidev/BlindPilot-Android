@@ -14,6 +14,8 @@ import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -24,9 +26,11 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.*
 import org.blindpilot.android.actions.DeviceAccessibilityService
+import org.blindpilot.android.agent.AgentMenu
 import org.blindpilot.android.backends.CloudBackend
 import org.blindpilot.android.backends.HermesBackend
 import org.blindpilot.android.backends.ProviderCatalog
+import org.blindpilot.android.backends.PullRequest
 import org.blindpilot.android.core.*
 import org.blindpilot.android.backends.UsageReport
 import org.blindpilot.android.data.AutoArchiveMode
@@ -40,9 +44,10 @@ import java.util.Locale
 import java.util.UUID
 
 class MainActivity : Activity() {
-    private lateinit var controller: ChatController
-    private val store get() = controller.store
-    private val prefs get() = controller.preferences
+    internal lateinit var controller: ChatController
+    internal val store get() = controller.store
+    internal val prefs get() = controller.preferences
+    private val agentMenu by lazy { AgentMenu(this) }
     private val models by lazy { ModelManager(this) }
     private val catalog by lazy { ModelCatalog() }
     private lateinit var heading: TextView
@@ -64,7 +69,7 @@ class MainActivity : Activity() {
     private var accounts = listOf<Account>()
     private var seenRevision = -1
     private val listener: () -> Unit = { refresh() }
-    private var conversationId: String
+    internal var conversationId: String
         get() = prefs.getString("conversation", "").orEmpty()
         set(value) { prefs.edit().putString("conversation", value).apply() }
     /** Chats kept at hand, in order, like desktop Chat tabs. Deleted conversations drop out. */
@@ -160,13 +165,13 @@ class MainActivity : Activity() {
         orientation = LinearLayout.HORIZONTAL
         views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
     }
-    private fun labeled(label: String, field: View) = LinearLayout(this).apply {
+    internal fun labeled(label: String, field: View) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         if (field.id == View.NO_ID) field.id = View.generateViewId()
         addView(TextView(context).apply { text = label; labelFor = field.id })
         addView(field)
     }
-    private fun input(value: String, type: Int = InputType.TYPE_CLASS_TEXT) = EditText(this).apply { setText(value); inputType = type }
+    internal fun input(value: String, type: Int = InputType.TYPE_CLASS_TEXT) = EditText(this).apply { setText(value); inputType = type }
     private fun spinner(options: List<String>, selected: String) = Spinner(this).apply {
         adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, options)
         setSelection(options.indexOf(selected).coerceAtLeast(0))
@@ -174,23 +179,23 @@ class MainActivity : Activity() {
 
     // State
 
-    private fun reloadAccounts() { accounts = store.accounts() }
+    internal fun reloadAccounts() { accounts = store.accounts() }
     private fun conversation() = store.conversation(conversationId)
-    private fun currentAccount(): Account? {
+    internal fun currentAccount(): Account? {
         val id = conversation()?.accountId ?: prefs.getString("account", "")
         val account = accounts.find { it.id == id } ?: return accounts.firstOrNull()
         val settings = if (conversationId.isEmpty()) null else store.chatProfile(conversationId)
         return if (settings != null && settings.accountId == account.id && settings.model.isNotBlank()) account.copy(model = settings.model) else account
     }
-    private fun currentProfile(): Profile {
+    internal fun currentProfile(): Profile {
         if (conversationId.isNotEmpty()) store.chatProfile(conversationId)?.let { return it }
         val all = store.profiles()
         val id = conversation()?.profileId ?: prefs.getString("profile", "")
         return all.find { it.id == id } ?: all.first()
     }
-    private fun say(message: String) = controller.updateStatus(message)
-    private fun ui(block: () -> Unit) = runOnUiThread { if (!isDestroyed) block() }
-    private fun task(label: String, operation: (Cancellation) -> String) {
+    internal fun say(message: String) = controller.updateStatus(message)
+    internal fun ui(block: () -> Unit) = runOnUiThread { if (!isDestroyed) block() }
+    internal fun task(label: String, operation: (Cancellation) -> String) {
         try { controller.beginOperation(label, operation) } catch (e: IllegalStateException) { say(e.message ?: "Another task is running.") }
     }
 
@@ -211,7 +216,8 @@ class MainActivity : Activity() {
             if (statusEvent(status) in setOf("stop", "error")) feedback.reset()
             feedback.status(status, if (status == controller.toolStatus) "tool" else statusEvent(status))
         }
-        val previousResponse = rows.lastOrNull()
+        // Queued messages follow the answer in progress and must not hide it.
+        val previousResponse = rows.lastOrNull { it.state != "queued" }
         val latest = if (conversation == null) emptyList() else store.rows(conversation.id)
         val thinking = conversation?.let { controller.thinking(it.id) }
         val activity = conversation?.let { controller.activities(it.id) }
@@ -238,11 +244,14 @@ class MainActivity : Activity() {
                 adapter.addAll(labels)
                 adapter.notifyDataSetChanged()
             }
-            val last = latest.lastOrNull()
+            val answered = latest.filter { it.state != "queued" }
+            val last = answered.lastOrNull()
             if (last != null && last.message.role == "assistant" && controller.foreground) {
                 val finished = last.state == "complete" && (previousResponse?.state == "streaming" && previousResponse.id == last.id ||
-                    previousResponse?.message?.role == "user" && previousResponse.id < last.id && latest.getOrNull(latest.lastIndex - 1)?.id == previousResponse.id)
-                if (prefs.getBoolean("live_$conversationId", prefs.getBoolean("live", false))) {
+                    previousResponse?.message?.role == "user" && previousResponse.id < last.id && answered.getOrNull(answered.lastIndex - 1)?.id == previousResponse.id)
+                if (voice && last.state != "streaming") {
+                    if (finished) speakAndListen(last.message.content) else if (previousResponse?.id == last.id && previousResponse.state == "streaming") endVoice("Voice conversation ended.")
+                } else if (prefs.getBoolean("live_$conversationId", prefs.getBoolean("live", false))) {
                     if (last.state == "streaming" || finished) feedback.stream(last.id, last.message.content, finished)
 
                 } else if (finished && prefs.getBoolean("read_reply_$conversationId", prefs.getBoolean("read_replies", false))) {
@@ -256,13 +265,14 @@ class MainActivity : Activity() {
     private fun modelName(account: Account) = if (account.provider == "local") File(account.model).name else account.model
     private fun providerLabel(id: String) = when (id) {
         "hermes" -> "Remote Hermes"; "local" -> "On-device model"; "samsung" -> "Samsung Galaxy AI"
+        Account.REMOTE_AGENT -> "Coding agent on a computer (OpenCode)"; Account.LOCAL_AGENT -> "Coding agent on this device (OpenCode)"
         else -> ProviderCatalog.find(id)?.label ?: id
     }
     private fun summary(row: MessageRow): String {
         val message = row.message
         val state = row.state
         val who = when (message.role) { "user" -> "You"; "assistant" -> "Assistant"; "system" -> "Summary"; else -> message.role }
-        val note = when (state) { "streaming" -> " (writing)"; "interrupted" -> " (interrupted)"; "error" -> " (error)"; else -> "" }
+        val note = when (state) { "streaming" -> " (writing)"; "interrupted" -> " (interrupted)"; "error" -> " (error)"; "queued" -> " (queued)"; "unsent" -> " (not sent)"; else -> "" }
         if (message.role == "thinking") {
             // Thinking runs longer than the answer; the row says how much, and opening it reads it.
             if (message.content.length > 4096) return "Thinking$note. Open to read."
@@ -282,7 +292,7 @@ class MainActivity : Activity() {
 
     // Chat
 
-    private fun newChat() {
+    internal fun newChat() {
         if (conversationId.isNotEmpty()) store.setDraft(conversationId, composer.text.toString())
         conversationId = ""
         composer.setText("")
@@ -291,24 +301,48 @@ class MainActivity : Activity() {
         composer.requestFocus()
     }
 
-    private fun send() {
-        if (controller.running(conversationId)) return say("This chat is already working. Choose Stop first, or open another chat.")
+    /** [compacted] is true when this chat was just compacted, so a still long chat is sent as it is. */
+    private fun send(compacted: Boolean = false) {
+        val whenBusy = prefs.getString(ChatController.PREF_WHEN_BUSY, "queue")
+        val busy = controller.running(conversationId)
+        if (busy && whenBusy == "refuse") return say("This chat is already working. Choose Stop first, or open another chat.")
+        if (busy && deviceActions.isChecked) return say("This chat is already working, and a message that operates the device cannot wait in the queue. Choose Stop first.")
         val text = composer.text.toString().trim()
         if (text.isEmpty() && pending.isEmpty()) { composer.requestFocus(); return say("Write a message first.") }
         reloadAccounts()
         val account = currentAccount() ?: return say("Add an account first: open Menu, then Accounts.")
-        if (account.model.isBlank() && account.provider != "hermes") return say("Choose a model first with the Model button.")
+        if (account.model.isBlank() && account.needsModel) return say("Choose a model first with the Model button.")
         val profile = currentProfile()
         feedback.reset()
         val sending = pending
         if (conversationId.isEmpty()) conversationId = store.newConversation(text.lineSequence().first().take(60).ifBlank { "Attachment" }, account.id, profile.id)
         keepOpen(conversationId)
         val history = store.rows(conversationId).filter { it.state == "complete" }.map { it.message }
+        val limit = prefs.getInt(ChatController.PREF_AUTO_COMPACT, 0) * 1000L
+        // Four characters are about one token; providers count exactly only after a request.
+        if (limit > 0 && !compacted && !busy && !account.isAgent && account.provider != "hermes" && history.size > COMPACT_KEEP && history.sumOf { it.content.length.toLong() } / 4 > limit) {
+            val source = conversationId
+            compact { id ->
+                if (conversationId != source) return@compact say("Compacted conversation ready. Your message is still a draft in the original.")
+                store.setDraft(id, composer.text.toString())
+                attachmentsByChat[id] = sending.toMutableList()
+                sending.clear()
+                composer.setText("")
+                openConversation(id)
+                // On-device models run alone, so the compact task must end first.
+                fun sendWhenFree() { if (conversationId == id) { if (controller.operationRunning) composer.postDelayed(::sendWhenFree, 100) else send(compacted = true) } }
+                sendWhenFree()
+            }
+            return
+        }
         val request = ChatRequest(account, profile, history + ChatMessage("user", text, sending.toList()))
-        try { controller.send(conversationId, request, deviceActions.isChecked) } catch (e: Exception) { return say(ChatController.safeError(e)) }
+        try {
+            if (busy) controller.queue(conversationId, request, interrupt = whenBusy == "interrupt")
+            else controller.send(conversationId, request, deviceActions.isChecked)
+        } catch (e: Exception) { return say(ChatController.safeError(e)) }
         controller.sound("sent")
         // Confirms what dictation or a paste actually sent.
-        if (pref(ChatController.PREF_READ_BACK)) say("Sent: " + text.ifBlank { sending.joinToString { it.name } }.take(300))
+        if (pref(ChatController.PREF_READ_BACK)) say((if (busy && whenBusy == "queue") "Queued: " else "Sent: ") + text.ifBlank { sending.joinToString { it.name } }.take(300))
         sending.clear()
         composer.setText("")
         store.setDraft(conversationId, "")
@@ -333,6 +367,7 @@ class MainActivity : Activity() {
         }
         try {
             startActivityForResult(intent, REQUEST_DICTATE)
+            listening = true
         } catch (e: ActivityNotFoundException) {
             say("Dictation is not available: no speech recognition app is installed on this device.")
         }
@@ -340,20 +375,72 @@ class MainActivity : Activity() {
 
     /** Appends a finished dictation to the composer, cursor at the end, focus back in the field. Nothing is sent. */
     private fun onDictationResult(resultCode: Int, data: Intent?) {
+        listening = false
+        if (voice && resultCode != RESULT_OK) return endVoice("Voice conversation ended.")
         if (resultCode != RESULT_OK) return // The user backed out of the recognizer; the composer is unchanged.
         val dictated = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
         val updated = Dictation.append(composer.text.toString(), dictated)
         if (updated == composer.text.toString()) {
-            say("Dictation did not add any text.")
+            if (voice) endVoice("Nothing was heard. Voice conversation ended.") else say("Dictation did not add any text.")
             return
         }
         composer.setText(updated)
         composer.setSelection(updated.length)
+        if (voice) {
+            send()
+            if (!controller.running(conversationId) && !controller.operationRunning) endVoice(controller.status)
+            return
+        }
         composer.requestFocus()
         say("Dictated text added to your message. Review it, then choose Send to send it.")
     }
 
+    // Voice conversation: speak, hear the reply through Android text to speech, speak again.
+
+    private var voice = false
+    /** The speech recognizer covers this screen, so leaving it then is not leaving the app. */
+    private var listening = false
+    private var voiceSpeech: TextToSpeech? = null
+
+    private fun startVoice() {
+        if (voice) return endVoice("Voice conversation ended.")
+        if (controller.running(conversationId)) return say("Wait for the current answer first.")
+        voice = true
+        dictate()
+        if (!listening) voice = false
+    }
+
+    private fun endVoice(message: String) {
+        voice = false
+        voiceSpeech?.shutdown()
+        voiceSpeech = null
+        say(message)
+    }
+
+    private fun speakAndListen(reply: String) {
+        val parts = reply.replace(Regex("```[\\s\\S]*?```"), " Code block. ").ifBlank { "The answer is empty." }.chunked(3500)
+        val engine = voiceSpeech
+        if (engine == null) {
+            voiceSpeech = TextToSpeech(applicationContext) { result -> ui {
+                if (voice) { if (result == TextToSpeech.SUCCESS) speakAndListen(reply) else endVoice("Android text to speech is not available. Voice conversation ended.") }
+            } }
+            return
+        }
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {}
+            override fun onDone(id: String?) { if (id == "last") ui { if (voice) dictate() } }
+            @Deprecated("Required by the platform class") override fun onError(id: String?) = ui { if (voice) endVoice("Speech failed. Voice conversation ended.") }
+        })
+        parts.forEachIndexed { i, part -> engine.speak(part, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, if (i == parts.lastIndex) "last" else "part") }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (voice && !listening) endVoice("Voice conversation ended.")
+    }
+
     private fun stop() = when {
+        voice && !controller.running(conversationId) -> endVoice("Voice conversation ended.")
         controller.running(conversationId) -> controller.stop(conversationId)
         controller.operationRunning -> controller.stop(ChatController.OPERATION)
         controller.busy -> say("Nothing is running in this chat. ${othersWorking()} Open that chat to stop it, or use Stop in the notification to end everything.")
@@ -476,6 +563,9 @@ class MainActivity : Activity() {
         actions += "Share" to { share(text) }
         val links = linksIn(text)
         if (links.isNotEmpty()) actions += "Links" to { pick("Links", links) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(links[it]))) } }
+        PullRequest.LINK.find(text)?.let { match -> actions += "Pull request status" to {
+            task("Asking GitHub") { cancel -> val report = PullRequest().report(match.value, cancel); ui { readText("Pull request", report) }; "Pull request status ready" }
+        } }
         val code = codeIn(text)
         if (code.isNotEmpty()) actions += "Copy code block" to { pick("Code blocks", code.mapIndexed { i, c -> "Block ${i + 1}: " + c.lineSequence().first().take(80) }) { copy(code[it], "Code block") } }
         actions += "Details" to {
@@ -508,7 +598,7 @@ class MainActivity : Activity() {
     private fun branch(row: MessageRow) {
         val source = conversation() ?: return
         val id = store.newConversation("${source.title} (branch)", source.accountId, source.profileId)
-        rows.filter { it.id <= row.id }.forEach { store.addMessage(id, it.message, it.state) }
+        rows.filter { it.id <= row.id && it.state != "queued" }.forEach { store.addMessage(id, it.message, it.state) }
         openConversation(id)
     }
 
@@ -647,7 +737,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun readText(title: String, text: String) {
+    internal fun readText(title: String, text: String) {
         val body = TextView(this).apply {
             this.text = text; setTextIsSelectable(true); textSize = scaledTextSize(18f); setPadding(dp(16), dp(8), dp(16), dp(8))
         }
@@ -687,6 +777,9 @@ class MainActivity : Activity() {
         val later = rows.count { it.id > user.id }
         val run = {
             store.deleteMessagesAfter(conversationId, user.id)
+            store.updateMessage(user.id, user.message.content, "complete")
+            // The agent's session still holds the removed answer: start a new one from this history.
+            controller.setAgentSession(conversationId, null, "")
             reloadAccounts()
             val account = currentAccount()
             if (account == null) say("Add an account first: open Menu, then Accounts.")
@@ -720,12 +813,12 @@ class MainActivity : Activity() {
 
     // Lists and dialogs
 
-    private fun pick(title: String, items: List<String>, onPick: (Int) -> Unit) {
+    internal fun pick(title: String, items: List<String>, onPick: (Int) -> Unit) {
         AlertDialog.Builder(this).setTitle(title).setItems(items.toTypedArray()) { _, which -> onPick(which) }.setNegativeButton("Cancel", null).show()
     }
 
     /** A filterable list for long collections such as models and conversations. */
-    private fun searchList(title: String, items: List<String>, extra: Pair<String, () -> Unit>? = null, neutral: Pair<String, () -> Unit>? = null,
+    internal fun searchList(title: String, items: List<String>, extra: Pair<String, () -> Unit>? = null, neutral: Pair<String, () -> Unit>? = null,
                            actions: ((Int) -> List<Pair<String, () -> Unit>>)? = null, filterChoice: Pair<String, () -> Unit>? = null, onPick: (Int) -> Unit) {
         val shown = items.indices.toMutableList()
         var dialog: AlertDialog? = null
@@ -756,7 +849,7 @@ class MainActivity : Activity() {
     }
 
     /** Keeps the form open and reports the problem when [save] returns an error. */
-    private fun form(title: String, fields: List<View>, save: () -> String?) {
+    internal fun form(title: String, fields: List<View>, save: () -> String?) {
         val error = TextView(this).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), dp(8)); addView(error); fields.forEach(::addView) }
         val dialog = AlertDialog.Builder(this).setTitle(title).setView(ScrollView(this).apply { addView(box) })
@@ -767,12 +860,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun textPrompt(title: String, value: String, save: (String) -> Unit) {
+    internal fun textPrompt(title: String, value: String, save: (String) -> Unit) {
         val field = input(value)
         form(title, listOf(labeled(title, field))) { val text = field.text.toString().trim(); if (text.isEmpty()) "Enter a value." else { save(text); null } }
     }
 
-    private fun confirm(message: String, action: () -> Unit) {
+    internal fun confirm(message: String, action: () -> Unit) {
         AlertDialog.Builder(this).setTitle("Confirm").setMessage(message).setPositiveButton("Yes") { _, _ -> action() }.setNegativeButton("No", null).show()
     }
 
@@ -874,7 +967,7 @@ class MainActivity : Activity() {
         searchList("Conversations matching $query", matches.map { it.title }) { openConversation(matches[it].id) }
     }
 
-    private fun openConversation(id: String) {
+    internal fun openConversation(id: String) {
         if (conversationId.isNotEmpty()) store.setDraft(conversationId, composer.text.toString())
         conversationId = id
         keepOpen(id)
@@ -953,6 +1046,7 @@ class MainActivity : Activity() {
             "Accounts" to ::showAccounts, "Profiles" to ::showProfiles, "On-device models" to ::showLocalModels,
             "Scheduled prompts" to { startActivity(Intent(this, ScheduleActivity::class.java)) },
             "Remote conversations" to { startActivity(Intent(this, org.blindpilot.android.remote.RemoteActivity::class.java)) },
+            "Coding agent" to agentMenu::show,
             "Hermes sessions" to ::showHermesSessions, "Hermes commands" to ::showHermesCommands,
             "Rename conversation" to { conversation()?.let { c -> textPrompt("Conversation title", c.title) { store.rename(c.id, it) } } ?: say("Open a conversation first.") },
             "Export conversation" to { if (conversationId.isEmpty()) say("Open a conversation first.") else export(conversationId) },
@@ -963,8 +1057,8 @@ class MainActivity : Activity() {
             "Jump to latest response" to ::jumpToLatest,
             "Repeat last announcement" to ::repeatAnnouncement,
             "Delete conversation" to { conversation()?.let { c -> confirm("Delete ${c.title}? This cannot be undone.") { store.deleteConversation(c.id); newChat() } } ?: say("Open a conversation first.") },
-            "Compact conversation" to ::compact, "Usage report" to ::showUsage,
-            "Device assistance" to ::showDeviceAssistance, "Preferences" to ::showPreferences, "Speech output and events" to ::speechSettings, "Sound packs" to ::soundPacks, "Stop speech" to { feedback.stop() }, "Diagnostics" to ::showDiagnostics,
+            "Compact conversation" to { compact() }, "Task status" to { readText("Task status", controller.taskReport()) }, "Voice conversation" to ::startVoice, "Usage report" to ::showUsage,
+            "Device assistance" to ::showDeviceAssistance, "Preferences" to ::showPreferences, "Speech output and events" to ::speechSettings, "Sound packs" to ::soundPacks, "Stop speech" to { feedback.stop() }, "Diagnostics" to ::showDiagnostics, "Storage" to ::showStorage, "Use as digital assistant" to ::showAssistant,
             "Check for updates" to { checkForUpdates(quiet = false) }, "Help" to ::showHelp,
             "Report an issue on GitHub" to ::showReportIssue, "About" to ::showAbout,
         )
@@ -1021,8 +1115,10 @@ class MainActivity : Activity() {
         pick("Use account", accounts.map { "${it.name}, ${providerLabel(it.provider)}" }) { index -> useAccount(accounts[index]) }
     }
 
-    private fun useAccount(account: Account) {
+    internal fun useAccount(account: Account) {
         prefs.edit().putString("account", account.id).apply()
+        // Coming back later must not resume a session that missed the messages in between.
+        if (conversation()?.accountId != account.id) controller.setAgentSession(conversationId, null, "")
         conversation()?.let { store.setConversationAccount(it.id, account.id, it.profileId) }
         refresh()
         say("Using ${account.name}")
@@ -1048,12 +1144,14 @@ class MainActivity : Activity() {
     }
 
     private fun addAccount() {
-        val ids = ProviderCatalog.providers.map { it.id } + listOf("hermes", "local", "samsung")
+        val ids = ProviderCatalog.providers.map { it.id } + listOf(Account.REMOTE_AGENT, Account.LOCAL_AGENT, "hermes", "local", "samsung")
         pick("Account type", ids.map(::providerLabel)) { index ->
             when (val id = ids[index]) {
                 "samsung" -> AlertDialog.Builder(this).setTitle("Samsung Galaxy AI").setMessage(SAMSUNG_PENDING).setPositiveButton("OK", null).show()
                 "hermes" -> editAccount(Account(name = "Hermes", provider = "hermes"))
                 "local" -> editAccount(Account(name = "On-device", provider = "local"))
+                Account.REMOTE_AGENT -> editAccount(Account(name = "OpenCode", provider = id))
+                Account.LOCAL_AGENT -> editAccount(Account(name = "On-device agent", provider = id))
                 else -> editAccount(ProviderCatalog.defaults(id))
             }
         }
@@ -1062,6 +1160,11 @@ class MainActivity : Activity() {
     private fun editAccount(account: Account) {
         val isNew = accounts.none { it.id == account.id }
         val name = input(account.name)
+        fun saved(updated: Account) {
+            store.saveAccount(updated)
+            if (isNew) { prefs.edit().putString("account", updated.id).apply(); conversation()?.let { store.setConversationAccount(it.id, updated.id, it.profileId) } }
+        }
+        if (account.isAgent) return agentMenu.edit(account, labeled("Account name", name), { name.text.toString() }, isNew, ::saved)
         val baseUrl = input(account.baseUrl, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         val secret = input(account.apiKey, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         val model = input(account.model)
@@ -1093,8 +1196,7 @@ class MainActivity : Activity() {
                     apiKey = secret.text.toString().trim(), model = model.text.toString().trim(), customHeaders = headers.text.toString().ifBlank { "{}" }, customBody = body.text.toString().ifBlank { "{}" })
             }.copy(name = name.text.toString().trim())
             if (updated.provider == "hermes" && updated.credential == "password" && updated.username.isBlank()) return@form "Enter the Hermes username."
-            store.saveAccount(updated)
-            if (isNew) { prefs.edit().putString("account", updated.id).apply(); conversation()?.let { store.setConversationAccount(it.id, updated.id, it.profileId) } }
+            saved(updated)
             if (isNew && updated.provider == "chatgpt") signInChatGpt(updated)
             null
         }
@@ -1127,10 +1229,10 @@ class MainActivity : Activity() {
                 pick("On-device model", installed.map { "${it.name}, ${size(it.bytes)}" }) { save(installed[it].path) }
             }
             else -> task("Loading models for ${account.name}") { cancel ->
-                val backend = controller.backend(account)
+                val backend = controller.backend(account, cancel)
                 val ids = backend.models(account, cancel)
                 val dates = ids.associateWith { (backend as? CloudBackend)?.created(account, it) ?: 0L }
-                ui { showModels(ids, dates, account.model, ::save) }
+                ui { showModels(ids, dates, account.model, save = ::save) }
                 "${ids.size} models available"
             }
         }
@@ -1152,7 +1254,11 @@ class MainActivity : Activity() {
         say(if (model in favourites) "$model added to favourites" else "$model removed from favourites")
     }
 
-    private fun showModels(ids: List<String>, dates: Map<String, Long>, current: String, save: (String) -> Unit) {
+    private fun showModels(all: List<String>, dates: Map<String, Long>, current: String, showHidden: Boolean = false, save: (String) -> Unit) {
+        val hidden = ModelPickerGroups.decode(prefs.getString(HIDDEN_MODELS_KEY, "").orEmpty())
+        val ids = if (showHidden) all.filter { it in hidden } else all - hidden.toSet()
+        val hiddenCount = all.count { it in hidden }
+        fun again(hiddenToo: Boolean = showHidden) = showModels(all, dates, current, hiddenToo, save)
         val order = prefs.getString("model_sort", MODEL_SORTS.first()).orEmpty()
         val sorted = when (order) {
             "Newest first" -> ids.sortedByDescending { dates[it] ?: 0 }
@@ -1171,15 +1277,18 @@ class MainActivity : Activity() {
                 else -> ""
             }
         }
-        searchList("Models, $order${if (undated) "; this provider gives no dates" else ""}", labels,
+        searchList("${if (showHidden) "Hidden models" else "Models"}, $order${if (undated) "; this provider gives no dates" else ""}", labels,
             "Enter model ID" to { textPrompt("Model ID", current) { save(it) } },
-            "Sort" to { pick("Sort models", MODEL_SORTS) { prefs.edit().putString("model_sort", MODEL_SORTS[it]).apply(); showModels(ids, dates, current, save) } },
+            "Sort" to { pick("Sort models", MODEL_SORTS) { prefs.edit().putString("model_sort", MODEL_SORTS[it]).apply(); again() } },
             actions = { index ->
                 val entry = entries[index]
                 listOf((if (entry.group == ModelPickerGroups.GROUP_FAVOURITE) "Remove from favourites" else "Add to favourites") to {
-                    toggleFavouriteModel(entry.model); showModels(ids, dates, current, save)
+                    toggleFavouriteModel(entry.model); again()
+                }, (if (showHidden) "Show in the model list" else "Hide from the model list") to {
+                    prefs.edit().putString(HIDDEN_MODELS_KEY, ModelPickerGroups.encode(ModelPickerGroups.toggleFavourite(hidden, entry.model))).apply()
+                    say(if (showHidden) "${entry.model} is shown again" else "${entry.model} is hidden"); again()
                 })
-            }) { save(entries[it].model) }
+            }, filterChoice = if (showHidden) "Show all other models" to { again(false) } else if (hiddenCount > 0) "Show hidden models ($hiddenCount)" to { again(true) } else null) { save(entries[it].model) }
     }
 
     // Profiles
@@ -1354,7 +1463,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun progress(label: String): (Long, Long) -> Unit {
+    internal fun progress(label: String): (Long, Long) -> Unit {
         var last = -1L
         return { done, total ->
             val step = if (total > 0) done * 10 / total else done / (100L * 1024 * 1024)
@@ -1495,11 +1604,19 @@ class MainActivity : Activity() {
         val theme = spinner(AppTheme.LABELS, AppTheme.LABELS[AppTheme.VALUES.indexOf(themeBefore)])
         val textSizeBefore = prefs.getString(ChatController.PREF_TEXT_SIZE, TEXT_SIZE_VALUES[0])
         val textSize = spinner(TEXT_SIZE_LABELS, TEXT_SIZE_LABELS[TEXT_SIZE_VALUES.indexOf(textSizeBefore).coerceAtLeast(0)])
-        form("Preferences", boxes + labeled("Working sound", workingSound) + labeled("Auto-archive", archiveMode) +
+        val busyValues = listOf("queue", "interrupt", "refuse")
+        val busyLabels = listOf("Send the message after the current answer", "Stop the current answer and send", "Do not send")
+        val whenBusy = spinner(busyLabels, busyLabels[busyValues.indexOf(prefs.getString(ChatController.PREF_WHEN_BUSY, "queue")).coerceAtLeast(0)])
+        val autoCompact = input(prefs.getInt(ChatController.PREF_AUTO_COMPACT, 0).toString(), InputType.TYPE_CLASS_NUMBER)
+        val shared = input(prefs.getString(ChatController.PREF_SHARED_INSTRUCTIONS, "").orEmpty(), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES).apply { minLines = 3 }
+        form("Preferences", boxes + labeled("When you send while the chat is working", whenBusy) +
+            labeled("Compact automatically before sending when a chat is longer than this many thousand tokens, 0 for never", autoCompact) +
+            labeled("Instructions for every profile", shared) + labeled("Working sound", workingSound) + labeled("Auto-archive", archiveMode) +
             labeled("Auto-archive number: days for Archive after N days, conversations to keep for Keep at most N conversations", archiveValue) + labeled("Theme", theme) + labeled("Text size", textSize)) {
             val mode = archiveModes[archiveMode.selectedItemPosition]
             val number = archiveValue.text.toString().toIntOrNull()
             if (mode != AutoArchiveMode.OFF && (number == null || number < 1)) return@form "Enter an auto-archive number of at least 1, or choose Off for auto-archive."
+            val compactAt = autoCompact.text.toString().ifBlank { "0" }.toIntOrNull()?.takeIf { it <= 10_000 } ?: return@form "The automatic compact number must be from 0 to 10000."
             val themeAfter = AppTheme.VALUES[theme.selectedItemPosition]
             val textSizeAfter = TEXT_SIZE_VALUES[textSize.selectedItemPosition]
             prefs.edit().apply {
@@ -1508,6 +1625,9 @@ class MainActivity : Activity() {
                 putString(ChatController.PREF_AUTO_ARCHIVE_MODE, mode.name)
                 putInt(ChatController.PREF_AUTO_ARCHIVE_VALUE, number ?: 30)
                 putString(ChatController.PREF_THEME, themeAfter)
+                putString(ChatController.PREF_WHEN_BUSY, busyValues[whenBusy.selectedItemPosition])
+                putInt(ChatController.PREF_AUTO_COMPACT, compactAt)
+                putString(ChatController.PREF_SHARED_INSTRUCTIONS, shared.text.toString().trim())
                 putString(ChatController.PREF_TEXT_SIZE, textSizeAfter)
             }.apply()
             say("Preferences saved")
@@ -1516,6 +1636,46 @@ class MainActivity : Activity() {
             if (textSizeAfter != textSizeBefore) textSize.post { recreate() }
             null
         }
+    }
+
+    internal fun compose(text: String) { composer.setText(text); composer.setSelection(text.length); composer.requestFocus() }
+
+    private fun showStorage() = task("Measuring storage") { _ ->
+        fun total(vararg files: File) = files.sumOf { f -> f.walkTopDown().onEnter { !java.nio.file.Files.isSymbolicLink(it.toPath()) }.filter { it.isFile && !java.nio.file.Files.isSymbolicLink(it.toPath()) }.sumOf { it.length() } }
+        val folder = File(filesDir, "attachments")
+        val waiting = attachmentsByChat.values.toList().flatMap { it.toList() }.map { it.path }
+        val used = store.attachmentPaths() + waiting.map { File(it).canonicalPath }
+        // A day of grace: a file being attached right now is not in either list yet.
+        val unused = folder.walkTopDown().filter { it.isFile && it.canonicalPath !in used && System.currentTimeMillis() - it.lastModified() > 86_400_000L }.toList()
+        val lines = listOf("Conversations: ${size(total(getDatabasePath("blindpilot.db")))}", "Attachments: ${size(total(folder))}", "Attachments of deleted messages: ${size(unused.sumOf { it.length() })}",
+            "On-device models: ${size(total(File(filesDir, "models")))}", "On-device agent and projects: ${size(total(File(filesDir, "agent")))}", "Temporary files: ${size(total(cacheDir))}")
+        ui {
+            AlertDialog.Builder(this).setTitle("Storage").setMessage(lines.joinToString("\n") + "\n\nDelete models in On-device models, and the agent in Coding agent, On this device.")
+                .setPositiveButton("Clean up") { _, _ -> confirm("Delete the attachments of deleted messages and the temporary files? Conversations keep their attachments.") {
+                    task("Cleaning up") { _ ->
+                        unused.forEach { it.delete(); it.parentFile?.delete() }
+                        cacheDir.listFiles().orEmpty().forEach { it.deleteRecursively() }
+                        "Storage cleaned up"
+                    }
+                } }.setNegativeButton("Close", null).show()
+        }
+        "Storage measured"
+    }
+
+    private fun showAssistant() {
+        AlertDialog.Builder(this).setTitle("Use as digital assistant").setMessage("In Android's settings, choose Digital assistant app, then BlindPilot. Android's assistant gesture or button then opens BlindPilot quick input. BlindPilot does not read your screen through it.")
+            .setPositiveButton("Open settings") { _, _ -> try { startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) } catch (_: ActivityNotFoundException) { say("This device has no assistant settings.") } }
+            .setNegativeButton("Close", null).show()
+    }
+
+    private var projectToSave = ""
+    @Suppress("DEPRECATION")
+    internal fun pickProjectArchive() = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+        .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")), REQUEST_PROJECT_IN)
+    @Suppress("DEPRECATION")
+    internal fun saveProjectArchive(name: String) {
+        projectToSave = name
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE, "$name.zip"), REQUEST_PROJECT_OUT)
     }
 
     private fun showDiagnostics() {
@@ -1600,11 +1760,12 @@ class MainActivity : Activity() {
     }
 
     /** Summarizes all but the newest messages into a new conversation. The original is not changed. */
-    private fun compact() {
+    private fun compact(ready: (String) -> Unit = ::openConversation) {
         val source = conversation() ?: return say("Open a conversation first.")
         val complete = store.rows(source.id).filter { it.state == "complete" }
         if (complete.size <= COMPACT_KEEP) return say("This conversation is too short to compact.")
         val account = currentAccount() ?: return say("Add an account first: open Menu, then Accounts.")
+        if (account.isAgent) return compose("/compact").also { say("The agent keeps this conversation in its session. Choose Send to compact it there.") }
         if (account.provider == "hermes") return say("Hermes keeps this conversation on its server. Shorten it there with a Hermes command.")
         val profile = currentProfile().copy(systemPrompt = "Summarize this conversation for continuation. Keep facts, names, decisions and open tasks; drop wording.",
             serverTools = emptyList(), streaming = false)
@@ -1616,7 +1777,7 @@ class MainActivity : Activity() {
             val id = store.newConversation("${source.title} (compacted)", source.accountId, source.profileId)
             store.addMessage(id, ChatMessage("system", "Summary of the earlier conversation:\n\n$summary"))
             keep.forEach { store.addMessage(id, it.message) }
-            ui { openConversation(id) }
+            ui { ready(id) }
             "Compacted conversation ready. The original is unchanged."
         }
     }
@@ -1624,7 +1785,7 @@ class MainActivity : Activity() {
     /** A separate question about the conversation up to [row], to any account. No tools, nothing saved. */
     private fun askAside(row: MessageRow) {
         reloadAccounts()
-        val choices = accounts.filter { it.provider !in setOf("hermes", "samsung") && it.model.isNotBlank() }
+        val choices = accounts.filter { it.provider !in setOf("hermes", "samsung") && !it.isAgent && it.model.isNotBlank() }
         if (choices.isEmpty()) return say("Add an account and choose its model first.")
         fun label(a: Account) = "${a.name}, ${modelName(a)}"
         val account = spinner(choices.map(::label), currentAccount()?.let(::label).orEmpty())
@@ -1751,6 +1912,12 @@ class MainActivity : Activity() {
         when (requestCode) {
             REQUEST_ATTACH -> attachDocument(uri)
             REQUEST_MODEL -> task("Importing model. Choose Stop to cancel.") { cancel -> "${models.import(uri, cancel, progress("Importing")).name} imported" }
+            REQUEST_PROJECT_IN -> textPrompt("Project name", describe(uri).first.substringBeforeLast('.')) { name ->
+                task("Importing $name") { cancel -> val count = requireNotNull(contentResolver.openInputStream(uri)).use { controller.localAgent.importProject(name, it, cancel) }; "$name imported with $count files" }
+            }
+            REQUEST_PROJECT_OUT -> { val name = projectToSave
+                task("Exporting $name") { cancel -> val count = requireNotNull(contentResolver.openOutputStream(uri)).use { controller.localAgent.exportProject(name, it, cancel) }; "$name exported with $count files" }
+            }
             REQUEST_EXPORT -> {
                 val id = exportId
                 val format = exportFormat
@@ -1779,6 +1946,8 @@ class MainActivity : Activity() {
         private const val REQUEST_EXPORT = 3
         private const val REQUEST_DICTATE = 4
         private const val REQUEST_CAMERA = 5
+        private const val REQUEST_PROJECT_IN = 6
+        private const val REQUEST_PROJECT_OUT = 7
         private const val COMPACT_KEEP = 6
         /** Stored values and labels for the text size preference, in the same order. Default scales nothing. */
         private val TEXT_SIZE_VALUES = listOf("default", "larger", "largest")
@@ -1792,6 +1961,7 @@ class MainActivity : Activity() {
         private val MODEL_SORTS = listOf("A to Z", "Z to A", "Newest first", "Oldest first")
         private const val FAVOURITE_MODELS_KEY = "model_favourites"
         private const val RECENT_MODELS_KEY = "model_recents"
+        private const val HIDDEN_MODELS_KEY = "model_hidden"
         const val SAMSUNG_PENDING = "Samsung Galaxy AI needs Samsung's partner SDK. Your registration is pending approval. This account type becomes available in an update after Samsung grants access."
         /** List id of the transient Thinking row; stored message ids are positive. */
         private const val THINKING_ROW = -1L
@@ -1802,7 +1972,7 @@ class MainActivity : Activity() {
 
             Getting started: open Menu, then Accounts, and add an account. Choose a model with the Model button. Write in the Message field and choose Send.
 
-            Model picker: favourite models are listed first, labelled favourite, then the models you used most recently, labelled recent, then all models in the chosen sort order. Long press a model, or use its actions with TalkBack, and choose Add to favourites or Remove from favourites.
+            Model picker: favourite models are listed first, labelled favourite, then the models you used most recently, labelled recent, then all models in the chosen sort order. Long press a model, or use its actions with TalkBack, and choose Add to favourites, Remove from favourites, or Hide from the model list. Show hidden models appears when some are hidden.
 
             Reading answers: the Messages list shows a short preview of each message. Activate a message to read all of it, select text, copy, share, or open its links and code blocks.
 
@@ -1837,6 +2007,22 @@ class MainActivity : Activity() {
             Working sound: in Preferences, Working sound can play a short soft tone every 2 seconds or every 5 seconds while a request runs, so you know BlindPilot is still working. It is off by default and never speaks or changes the announcements.
 
             Diagnostics: Menu, Diagnostics shows the app log: when BlindPilot started and each status change, with secrets removed. Messages are not logged, but conversation titles, which start as the first line of your first message, can appear. Copy puts the log on the clipboard; Clear empties it after you confirm. The log keeps at most 256 KB, newest entries kept.
+
+            Coding agent: Menu, Coding agent works with OpenCode 2, on a computer or on this device. For a computer, set OPENCODE_SERVER_PASSWORD there, run opencode serve --hostname 0.0.0.0 --port 4096, then add an account of the type Coding agent on a computer. For this device, open Menu, Coding agent, On this device; setup downloads Linux and OpenCode. Then connect a model provider under Model providers. Each chat is one session. The agent asks before it runs a command, changes a file, or uses a folder outside the project: Allow once, Always allow, or Deny. Denying ends the turn. The menu also has sessions, changed files in words, project files, commands, a shell command, agents such as plan and build, and MCP servers. The on-device agent runs with BlindPilot's own permissions, so read its requests.
+
+            Sending while a chat works: the message is queued and sent after the current answer. Preferences can change that to stop the answer and send, or not to send. If the answer fails or you stop it, queued messages are marked not sent; choose Resend on them.
+
+            Automatic compact: Preferences can compact a long chat before your next message is sent. The original conversation stays.
+
+            Task status: in the Menu, says what each running chat is doing, for how long, and when it last reported something. After two minutes of silence BlindPilot says so once.
+
+            Voice conversation: in the Menu. Speak, and the message is sent at once; the answer is read with Android text to speech, then BlindPilot listens again. Stop, or going back from the listening screen, ends it.
+
+            Digital assistant: Menu, Use as digital assistant explains how to open quick input with Android's assistant gesture.
+
+            Storage: in the Menu, shows what uses space and deletes attachments of deleted messages and temporary files.
+
+            Pull request status: an action on messages with a GitHub pull request link. It reads the state and checks of public pull requests.
 
             Stop ends this chat's task. While tasks run, a notification offers Stop for all of them. Failed connections and busy services are retried at most twice, never after the answer has started.
 

@@ -46,6 +46,7 @@ class BrynifyClient(
                 .connectTimeout(25, TimeUnit.SECONDS)
                 .readTimeout(timeoutSec.toLong(), TimeUnit.SECONDS)
                 .writeTimeout(25, TimeUnit.SECONDS)
+                .followSslRedirects(false)
                 .build()
             val request = Request.Builder().url(url)
             for ((key, value) in headers) request.header(key, value)

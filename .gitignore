@@ -8,3 +8,4 @@ local.properties
 *.jks
 *.keystore
 captures/
+app/src/main/jniLibs/

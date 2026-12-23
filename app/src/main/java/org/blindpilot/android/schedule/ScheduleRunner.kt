@@ -59,6 +59,7 @@ object ScheduleRunner {
                     "Scheduled prompts cannot run on a Hermes account: Hermes can ask a question or need an approval, and nobody is there to answer. Choose a cloud or on-device account.",
                 )
             }
+            if (account.isAgent) return failedBeforeConversation(store, scheduleId, "Scheduled prompts cannot run on a coding agent: it asks before it changes files or runs commands, and nobody is there to answer.")
             if (account.provider == "samsung") {
                 return failedBeforeConversation(store, scheduleId, "Scheduled prompts cannot run on a Samsung account: that backend is not available yet.")
             }
@@ -76,7 +77,7 @@ object ScheduleRunner {
                 mainStore.addMessage(conversationId, ChatMessage("user", schedule.prompt))
                 val cancel = Cancellation()
                 val result = controller.backend(safeAccount, cancel)
-                    .generate(ChatRequest(safeAccount, safeProfile, listOf(ChatMessage("user", schedule.prompt))), cancel) {}
+                    .generate(controller.withSharedInstructions(ChatRequest(safeAccount, safeProfile, listOf(ChatMessage("user", schedule.prompt)))), cancel) {}
                     .trim()
                 check(result.isNotEmpty()) { "The answer came back empty." }
                 mainStore.addMessage(conversationId, ChatMessage("assistant", result))

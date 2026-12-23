@@ -14,7 +14,7 @@ data class CatalogFile(val name: String, val url: String, val bytes: Long, val s
 /** Browses Hugging Face's public GGUF index. Blocking; call from a worker thread. */
 class ModelCatalog(
     private val base: String = "https://huggingface.co",
-    private val client: OkHttpClient = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build(),
+    private val client: OkHttpClient = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).followSslRedirects(false).build(),
 ) {
     fun search(query: String, sort: String, cancellation: Cancellation): List<CatalogModel> {
         require(sort in SORTS.values) { "Unknown sort order." }

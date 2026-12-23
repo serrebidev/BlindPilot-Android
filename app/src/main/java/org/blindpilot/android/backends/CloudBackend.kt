@@ -392,7 +392,7 @@ class CloudBackend(
         require(base.isNotBlank()) { "Enter a base URL for the compatible service." }
         val url = (base.trimEnd('/') + "/" + path).toHttpUrl()
         require(url.username.isEmpty() && url.password.isEmpty()) { "Put credentials in the API key or headers fields, not the URL." }
-        val local = url.host == "localhost" || url.host == "::1" || url.host.startsWith("127.") || url.host.startsWith("192.168.") || url.host.startsWith("10.") || Regex("172\\.(1[6-9]|2[0-9]|3[01])\\..*").matches(url.host)
+        val local = url.host in setOf("localhost", "127.0.0.1", "::1")
         require(url.isHttps || local) { "Remote providers require an HTTPS URL to protect messages and credentials." }
         return url
     }

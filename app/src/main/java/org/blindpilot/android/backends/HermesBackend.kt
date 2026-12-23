@@ -171,7 +171,7 @@ class HermesBackend(
             cancellation.check()
             val endpoint = endpoint(account.baseUrl)
             val local = endpoint.host in setOf("localhost", "127.0.0.1", "::1")
-            if (endpoint.scheme != "https" && account.apiKey.isNotEmpty() && !(allowInsecureLocalhost && local)) {
+            if (endpoint.scheme != "https" && !(local && (allowInsecureLocalhost || account.apiKey.isEmpty()))) {
                 throw IOException("Hermes credentials require a wss:// address. Cleartext is allowed only for explicitly configured loopback development.")
             }
             val jar = mutableListOf<Cookie>()

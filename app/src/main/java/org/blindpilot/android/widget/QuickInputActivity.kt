@@ -92,7 +92,7 @@ class QuickInputActivity : Activity() {
                 accountLine.text = "No account is set up yet. Open BlindPilot and add an account before using quick input."
                 sendButton.isEnabled = false
             }
-            current.model.isBlank() && current.provider != "hermes" -> {
+            current.model.isBlank() && current.needsModel -> {
                 accountLine.text = "Account: ${current.name}. No model is chosen yet, so sending is unavailable. Open BlindPilot and choose a model first."
                 sendButton.isEnabled = false
             }
@@ -119,7 +119,7 @@ class QuickInputActivity : Activity() {
         val text = composer.text.toString().trim()
         if (text.isEmpty()) { say("Write a message first."); composer.requestFocus(); return }
         val current = account ?: run { say("Add an account in BlindPilot first."); return }
-        if (current.model.isBlank() && current.provider != "hermes") { say("Choose a model in BlindPilot first."); return }
+        if (current.model.isBlank() && current.needsModel) { say("Choose a model in BlindPilot first."); return }
         val store = controller.store
         val profile = currentProfile()
         val id = store.newConversation(text.lineSequence().first().take(60).ifBlank { "Quick input" }, current.id, profile.id)

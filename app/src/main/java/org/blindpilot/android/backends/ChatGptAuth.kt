@@ -29,7 +29,7 @@ import java.util.concurrent.TimeUnit
 class ChatGptAuth(
     context: Context,
     private val onCredentials: (Account) -> Unit = {},
-    private val client: OkHttpClient = OkHttpClient.Builder().callTimeout(45, TimeUnit.SECONDS)
+    private val client: OkHttpClient = OkHttpClient.Builder().callTimeout(45, TimeUnit.SECONDS).followSslRedirects(false)
         .followRedirects(false).followSslRedirects(false).build(),
 ) {
     data class AuthResult(val credential: String, val accessToken: String, val label: String)

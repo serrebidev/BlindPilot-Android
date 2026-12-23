@@ -16,6 +16,12 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 
 
 - Cloud chat: OpenRouter, OpenAI, ChatGPT plan sign-in, Claude, Gemini, Z.AI, Moonshot AI, Kimi, DeepSeek, Groq, Mistral, xAI, Ollama Cloud, Demon Route, Venice AI, Command Code, OpenCode Go, Ollama (local, editable base URL, API key optional; cleartext allowed only to localhost and 127.0.0.1), and any OpenAI-compatible service. Streaming, cancellation, attachments (images, PDF, UTF-8 text), OpenRouter server tools, and reasoning effort.
+- Coding agents: [OpenCode](https://opencode.ai) 2 on a computer, or on this device inside a small Alpine Linux environment that BlindPilot installs for you. Sessions with history, live answers, tool rows, questions, slash commands, a shell command, agents such as plan and build, changed files read in words, a project file browser, model provider keys, MCP servers, and ZIP import and export of on-device projects. The agent asks before it runs commands, changes files, or leaves the project folder.
+- Send while a chat is working: the message waits in a queue, or stops the current answer, as you choose in Preferences.
+- Voice conversation: speak, hear the answer, and speak again. BlindPilot quick input can also be Android's digital assistant app.
+- Long chats can compact themselves before the next message. Task status says what each running chat is doing and for how long.
+- Pull request status: reads the state and checks of a public GitHub pull request that a message links to.
+- Storage: shows what uses space and cleans up files that no conversation needs. Models you never use can be hidden from the model list, and one set of instructions can apply to every profile.
 - Remote Hermes over its WebSocket gateway: sessions, history, slash commands, questions, and approvals.
 - On-device models: llama.cpp runs GGUF models offline. Browse Hugging Face's GGUF index by most downloaded, most liked, trending, or recently updated. Or import a file or download from an address. Every download is checked against the publisher's SHA-256.
 - Device assistance: an opt-in accessibility service lets a model read the screen and propose one action at a time. You approve every action, and Stop is always available in the app and in the notification. Your screen reader stays on.
@@ -57,6 +63,14 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 ## Remote conversations
 
 Menu, Remote conversations drives a conversation on another computer signed in to the same Brynify account: choose the computer, open one of its BlindPilot conversations, and read its answer as it streams, send messages, stop the response, and answer its questions and permission prompts from here. Sign in with your Brynify account on this device first; the computer at the other end needs BlindPilot listening (its Brynify menu, Listen for requests). Sharing as View there limits this device to watching.
+
+## Coding agents
+
+On a computer, set a password in `OPENCODE_SERVER_PASSWORD`, run `opencode serve --hostname 0.0.0.0 --port 4096`, and add an account of the type Coding agent on a computer. HTTPS works anywhere. Plain HTTP works only to an address on your own network or Tailscale, and only after you allow it for that account. OpenCode 1 is not supported.
+
+On this device, open Menu, Coding agent, On this device, and confirm the setup. It downloads about 150 MB. Then connect a model provider under Menu, Coding agent, Model providers.
+
+The on-device agent is not in a security sandbox. It runs with BlindPilot's own permissions, so a command you approve can read or change BlindPilot's data. New sessions ask before every command and file change; keep that on unless you trust the project.
 
 ## Speech and sound packs
 

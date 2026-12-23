@@ -23,7 +23,7 @@ data class LocalModel(val name: String, val path: String, val bytes: Long)
 
 /** All model operations run on the caller's worker thread. */
 class ModelManager(private val context: Context, private val client: OkHttpClient = OkHttpClient.Builder()
-    .readTimeout(60, TimeUnit.SECONDS).build()) {
+    .readTimeout(60, TimeUnit.SECONDS).followSslRedirects(false).build()) {
     private val directory = File(context.filesDir, "models").apply { check(mkdirs() || isDirectory) }
 
     fun list(): List<LocalModel> = synchronized(lock) {

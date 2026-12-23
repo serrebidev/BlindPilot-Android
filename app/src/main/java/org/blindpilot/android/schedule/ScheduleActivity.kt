@@ -243,6 +243,7 @@ class ScheduleActivity : Activity() {
             if (promptText.isEmpty()) return@form "Enter the prompt text."
             val chosenAccount = accounts.getOrNull(account.selectedItemPosition) ?: return@form "Choose an account."
             if (chosenAccount.provider == "hermes") return@form "Schedules cannot run on a Hermes account: Hermes can ask a question or need an approval, and nobody is there to answer. Choose a cloud or on-device account."
+            if (chosenAccount.isAgent) return@form "Schedules cannot run on a coding agent: it asks before it changes files or runs commands, and nobody is there to answer. Choose a cloud or on-device model account."
             if (chosenAccount.provider == "samsung") return@form "Schedules cannot run on a Samsung account: that backend is not available yet."
             if (chosenAccount.provider != "local" && chosenAccount.model.isBlank()) return@form "No model is chosen for ${chosenAccount.name}. Choose a model for it first, from the main screen's Model button."
             val chosenProfile = profiles.getOrNull(profile.selectedItemPosition) ?: return@form "Choose a profile."
@@ -360,6 +361,7 @@ class ScheduleActivity : Activity() {
     private fun providerLabel(id: String) = when (id) {
         "hermes" -> "Remote Hermes, not available for schedules"
         "local" -> "On-device model"
+        "opencode_agent", "local_agent" -> "Coding agent, not available for schedules"
         "samsung" -> "Samsung Galaxy AI, not available for schedules"
         else -> id
     }

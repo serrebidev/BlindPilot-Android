@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Android can allow plain HTTP by host name only, not for a private address range. Plain HTTP is
+     therefore open here and each client checks its own addresses: OpenCodeBackend.endpoint allows it to
+     the user's own network after they agree, and every other client only to this device. -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">127.0.0.1</domain>
-    </domain-config>
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

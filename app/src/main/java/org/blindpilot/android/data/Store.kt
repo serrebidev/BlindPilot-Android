@@ -124,18 +124,22 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
         db.execSQL("CREATE TABLE conversation_groups(conversation_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(conversation_id, name))")
         db.execSQL("CREATE INDEX conversation_groups_name ON conversation_groups(name)")
     }
-    fun recoverInterrupted() { writableDatabase.execSQL("UPDATE messages SET state='interrupted' WHERE state='streaming'") }
+    fun recoverInterrupted() {
+        writableDatabase.execSQL("UPDATE messages SET state='interrupted' WHERE state='streaming'")
+        writableDatabase.execSQL("UPDATE messages SET state='unsent' WHERE state='queued'")
+    }
     fun saveAccount(account:Account) {
         val json = JSONObject().put("name",account.name).put("provider",account.provider).put("baseUrl",account.baseUrl)
             .put("apiMode",account.apiMode).put("model",account.model).put("username",account.username)
             .put("sessionId",account.sessionId).put("customHeaders",account.customHeaders).put("customBody",account.customBody)
+            .put("directory",account.directory).put("agent",account.agent).put("askFirst",account.askFirst).put("allowHttp",account.allowHttp)
         secrets.put(account.id,JSONObject().put("apiKey",account.apiKey).put("credential",account.credential).toString())
         writableDatabase.insertWithOnConflict("accounts",null,ContentValues().apply { put("id",account.id); put("payload",json.toString()) },SQLiteDatabase.CONFLICT_REPLACE)
     }
     fun accounts():List<Account> = readableDatabase.rawQuery("SELECT id,payload FROM accounts ORDER BY rowid",null).use { c ->
         buildList { while(c.moveToNext()) {
             val id=c.getString(0); val j=JSONObject(c.getString(1)); val secret=JSONObject(secrets.get(id).ifEmpty { "{}" })
-            add(Account(id=id,name=j.getString("name"),provider=j.getString("provider"),baseUrl=j.optString("baseUrl"),apiKey=secret.optString("apiKey"),credential=secret.optString("credential","token"),apiMode=j.optString("apiMode","chat_completions"),model=j.optString("model"),username=j.optString("username"),sessionId=j.optString("sessionId"),customHeaders=j.optString("customHeaders","{}"),customBody=j.optString("customBody","{}")))
+            add(Account(id=id,name=j.getString("name"),provider=j.getString("provider"),baseUrl=j.optString("baseUrl"),apiKey=secret.optString("apiKey"),credential=secret.optString("credential","token"),apiMode=j.optString("apiMode","chat_completions"),model=j.optString("model"),username=j.optString("username"),sessionId=j.optString("sessionId"),customHeaders=j.optString("customHeaders","{}"),customBody=j.optString("customBody","{}"),directory=j.optString("directory"),agent=j.optString("agent"),askFirst=j.optBoolean("askFirst",true),allowHttp=j.optBoolean("allowHttp")))
         } }
     }
     fun deleteAccount(id:String) { writableDatabase.delete("accounts","id=?",arrayOf(id)); secrets.remove(id) }
@@ -214,19 +218,23 @@ class Store(context:Context, private val secrets:Secrets = KeystoreSecrets(conte
     fun messageState(id:Long):String = readableDatabase.rawQuery("SELECT state FROM messages WHERE id=?",arrayOf(id.toString())).use { if(it.moveToFirst()) it.getString(0) else "" }
     fun messages(conversationId:String):List<ChatMessage> = readableDatabase.rawQuery("SELECT role,content,attachments FROM messages WHERE conversation_id=? ORDER BY id",arrayOf(conversationId)).use { c -> buildList { while(c.moveToNext()) add(ChatMessage(c.getString(0),c.getString(1),parseAttachments(c.getString(2)))) } }
     fun rows(conversationId:String):List<MessageRow> = readableDatabase.rawQuery("SELECT id,role,content,attachments,state FROM messages WHERE conversation_id=? ORDER BY id",arrayOf(conversationId)).use { c -> buildList { while(c.moveToNext()) add(MessageRow(c.getLong(0),ChatMessage(c.getString(1),c.getString(2),parseAttachments(c.getString(3))),c.getString(4))) } }
-    // ponytail: attachment files of removed messages stay on disk; sweep unreferenced files if storage matters.
+    /** Files of removed messages stay on disk until Menu, Storage deletes them. */
+    fun attachmentPaths():Set<String> = readableDatabase.rawQuery("SELECT attachments FROM messages WHERE attachments!='[]'",null).use { c -> buildSet { while(c.moveToNext()) parseAttachments(c.getString(0)).forEach { add(it.path) } } }
     private fun createResponseDetails(db: SQLiteDatabase) {
         db.execSQL("ALTER TABLE conversations ADD COLUMN settings TEXT")
         db.execSQL("CREATE TABLE response_details(message_id INTEGER PRIMARY KEY,model TEXT NOT NULL,details TEXT NOT NULL)")
         db.execSQL("CREATE TRIGGER remove_response_details AFTER DELETE ON messages BEGIN DELETE FROM response_details WHERE message_id=old.id; END")
     }
 
-    fun recordResponse(id: Long, model: String, usage: TurnUsage?) {
+    /** [seconds] is the whole turn, so a speed includes the wait for the first word. */
+    fun recordResponse(id: Long, model: String, usage: TurnUsage?, seconds: Double? = null) {
         val details = listOfNotNull(
             usage?.promptTokens?.let { "Input tokens: $it" },
             usage?.completionTokens?.let { "Output tokens: $it" },
             usage?.totalTokens?.let { "Total tokens: $it" },
             usage?.cost?.let { "Cost in US dollars: $it" },
+            seconds?.let { "Response time: %.1f seconds".format(java.util.Locale.US, it) },
+            if (seconds != null && seconds > 0) usage?.completionTokens?.let { "Speed: %.1f output tokens per second".format(java.util.Locale.US, it / seconds) } else null,
         ).joinToString("\n")
         writableDatabase.execSQL("INSERT OR REPLACE INTO response_details SELECT id,?,? FROM messages WHERE id=?",
             arrayOf<Any>(model, details, id))

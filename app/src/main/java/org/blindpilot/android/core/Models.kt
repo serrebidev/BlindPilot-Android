@@ -16,7 +16,24 @@ data class Account(
     val sessionId: String = "",
     val customHeaders: String = "{}",
     val customBody: String = "{}",
-)
+    /** Coding agents only: the project folder on the server; blank uses the server's own. */
+    val directory: String = "",
+    /** Coding agents only: the agent to use, such as build or plan; blank uses the server's default. */
+    val agent: String = "",
+    /** Coding agents only: new sessions ask before commands, file changes and other folders. */
+    val askFirst: Boolean = true,
+    /** Coding agents only: plain HTTP to an address on the user's own network. */
+    val allowHttp: Boolean = false,
+) {
+    val isAgent get() = provider == REMOTE_AGENT || provider == LOCAL_AGENT
+    /** Hermes and coding agents have a default model of their own. */
+    val needsModel get() = provider != "hermes" && !isAgent
+
+    companion object {
+        const val REMOTE_AGENT = "opencode_agent"
+        const val LOCAL_AGENT = "local_agent"
+    }
+}
 
 data class Profile(
     val id: String = UUID.randomUUID().toString(),

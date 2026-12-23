@@ -26,6 +26,50 @@ class ChatControllerTest {
             "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"}}]}\n\n" +
             "data: [DONE]\n\n")
 
+    private fun waitUntil(done: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 15_000
+        while (!done() && System.currentTimeMillis() < deadline) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); Thread.sleep(50) }
+        assertTrue(done())
+    }
+
+    @Test fun queuedMessageIsSentAfterTheAnswer() {
+        val controller = ChatController.get(ApplicationProvider.getApplicationContext<Context>())
+        val store = controller.store
+        val cloud = Account(provider = "ollama", baseUrl = server.url("/v1").toString(), model = "test")
+        val id = store.newConversation("Queue", cloud.id, "")
+        server.enqueue(reply()); server.enqueue(reply())
+        controller.send(id, ChatRequest(cloud, Profile(), listOf(ChatMessage("user", "One"))), deviceActions = false)
+        controller.queue(id, ChatRequest(cloud, Profile(), listOf(ChatMessage("user", "Two"))), interrupt = false)
+        assertEquals("queued", store.rows(id).last().state)
+        waitUntil { !controller.busy && store.rows(id).size == 4 && store.rows(id).all { it.state == "complete" } }
+        assertEquals(listOf("One", "Answer", "Two", "Answer"), store.messages(id).map { it.content }.let { listOf(it[0], it[1], it[2], it[3]) })
+        server.takeRequest()
+        assertTrue("The second request carries the first answer", server.takeRequest().body.readUtf8().contains("Answer"))
+    }
+
+    @Test fun stopHandsQueuedMessagesBack() {
+        val controller = ChatController.get(ApplicationProvider.getApplicationContext<Context>())
+        val store = controller.store
+        val cloud = Account(provider = "ollama", baseUrl = server.url("/v1").toString(), model = "test")
+        val id = store.newConversation("Queue stop", cloud.id, "")
+        server.enqueue(reply())
+        controller.send(id, ChatRequest(cloud, Profile(), listOf(ChatMessage("user", "One"))), deviceActions = false)
+        controller.queue(id, ChatRequest(cloud, Profile(), listOf(ChatMessage("user", "Two"))), interrupt = false)
+        controller.stop(id)
+        waitUntil { !controller.busy && store.rows(id).last().state == "unsent" }
+        assertEquals(1, server.requestCount.coerceAtLeast(1))
+    }
+
+    @Test fun agentSessionBelongsToOneAccount() {
+        val controller = ChatController.get(ApplicationProvider.getApplicationContext<Context>())
+        val agent = Account(provider = Account.REMOTE_AGENT)
+        controller.setAgentSession("chat", agent, "ses_1")
+        assertEquals("ses_1", controller.agentSession("chat", agent))
+        assertEquals("", controller.agentSession("chat", agent.copy(id = "other")))
+        controller.setAgentSession("chat", null, "")
+        assertEquals("", controller.agentSession("chat", agent))
+    }
+
     @Test fun toolEventsBecomeTransientActivityRows() {
         val controller = ChatController.get(ApplicationProvider.getApplicationContext<Context>())
         val store = controller.store
