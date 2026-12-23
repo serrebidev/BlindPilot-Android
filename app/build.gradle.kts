@@ -38,7 +38,7 @@ dependencies {
 }
 
 // Robolectric downloads Android itself while the tests start, without a retry, and every test class fails when that
-// download does. Gradle fetches it instead: it tries again, and the runners keep its cache.
+// download does. Gradle fetches it instead, from the repositories in settings.gradle.kts, and the runners keep its cache.
 // The versions belong to the Robolectric version and the sdk of the tests: change them together.
 val robolectricAndroid = listOf("15-robolectric-13954326-i7", "9-robolectric-4913185-2-i7").map { version ->
     // Apart, or Gradle would keep only the newest.
